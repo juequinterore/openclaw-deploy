@@ -260,9 +260,13 @@ advanced" block, stay commented and are only needed for optional cases (see
 that section in `.env.example`): `COMPOSE_PROJECT_NAME` (defaults to the
 deploy directory name; namespaces containers and the `<project>_home`
 volume) and `OPENCLAW_HOME_VOLUME` (override the home volume's exact name)
-for running several agents on one host; `OPENCLAW_BRIDGE_PORT` /
-`OPENCLAW_MSTEAMS_PORT` (extra published ports, loopback-only by default) and
-`OPENCLAW_TZ` (container timezone) for channels/logging that need them; and
+for running several agents on one host; `OPENCLAW_GATEWAY_PORT` (host-side
+port for the gateway / Control UI, default `18789`) `OPENCLAW_BRIDGE_PORT` /
+`OPENCLAW_MSTEAMS_PORT` (extra published ports, loopback-only by default) — set
+any of these to remap the **host** port when the default is already taken on
+the host (the gateway always binds `18789`/`18790`/`3978` inside the container,
+so only the host side moves); `OPENCLAW_TZ` (container timezone) for
+channels/logging that need them; and
 the `OTEL_*` / `CLAUDE_WEB_*` block for OpenTelemetry export or web-session
 auth, neither of which this deployment uses by default.
 
@@ -293,7 +297,8 @@ Adds, on top of the vendored base compose file:
 
 Not used by default. Re-publishes the gateway port that
 `docker-compose.extra.yml` clears (`ports: !reset []`), bound to the **host
-loopback only** (`127.0.0.1:18789`), so the Control UI / dashboard is reachable
+loopback only** (`127.0.0.1:${OPENCLAW_GATEWAY_PORT:-18789}` — the same host
+port the base compose file uses), so the Control UI / dashboard is reachable
 in a browser for local validation and never exposed off the machine. Requires
 `OPENCLAW_GATEWAY_BIND=lan` and appending it to `COMPOSE_FILE`. See "Validating
 the coordinator (dashboard vs. local TUI)" for the enable/revert steps. Never
@@ -996,6 +1001,17 @@ See `docs.openclaw.ai/tools/subagents`.
   is pinned per-session at creation, not re-read from the global default on
   every turn. Use a new `--session` key or clear the old session's entry in
   `sessions.json`.
+- **`Bind for 127.0.0.1:18789 failed: port is already allocated`** on
+  `docker compose up` — the host port is already taken by another container or
+  service (check with `docker ps` and `ss -ltnp | grep 18789`). Remap the
+  host-side port: set `OPENCLAW_GATEWAY_PORT` (and, if they collide too,
+  `OPENCLAW_BRIDGE_PORT` / `OPENCLAW_MSTEAMS_PORT`) to a free port in `.env`,
+  then `docker compose up -d`. Only the host side moves — the gateway still
+  binds `18789` inside the container, so the healthcheck and `openclaw-cli` are
+  unaffected. Remember to update anything that points at the old host port (a
+  reverse proxy's `proxy_pass`, an SSH tunnel, the browse URL below). A failed
+  `up` can leave a `Created` container that wedges the retry — clear it with
+  `docker compose down` first.
 - **`curl 127.0.0.1:18789/healthz` fails from the host** after setting
   `gateway.bind: loopback` — expected. The app is listening on the
   container's own network-namespace loopback, not the host's; Docker's port

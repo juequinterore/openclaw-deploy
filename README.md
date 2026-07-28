@@ -112,7 +112,9 @@ Then browse **`http://127.0.0.1:18789/`** — auth token is
 `OPENCLAW_GATEWAY_TOKEN` from `.env`. This publishes to the **host loopback
 only** (not `0.0.0.0`); on a remote host, don't change that — instead tunnel
 in with `ssh -N -L 18789:127.0.0.1:18789 user@host` and browse the same
-`127.0.0.1:18789` URL locally.
+`127.0.0.1:18789` URL locally. If you set `OPENCLAW_GATEWAY_PORT` (e.g. because
+`18789` is already taken on the host), substitute that port in all three places
+above.
 
 Chatting with `main` here exercises real delegation (unlike the local `chat`
 command above) — this is the easiest way to see the coordinator route to
