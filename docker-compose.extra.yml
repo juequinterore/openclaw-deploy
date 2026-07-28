@@ -7,6 +7,18 @@ services:
     # than editing the base file) keeps this override-only and driftless
     # against upstream docker-compose.yml changes.
     ports: !reset []
+    environment:
+      # Pin the IN-CONTAINER gateway port to the value the gateway actually
+      # listens on (the base compose `command` and healthcheck both hardcode
+      # 18789). OPENCLAW_GATEWAY_PORT in .env is the HOST-published port only
+      # (e.g. 18889 when 18789 is already taken on the host); it must NOT reach
+      # runtime code via the env_file import, or the CLI — which resolves the
+      # gateway URL from this var and runs inside this container's network
+      # namespace — dials ws://127.0.0.1:<host-port> where nothing is
+      # listening, gets a 1006 abnormal closure, and silently falls back to
+      # EMBEDDED mode (breaking sessions_spawn completion/relay). Same class of
+      # leak the base file's environment: block already guards for #77436.
+      OPENCLAW_GATEWAY_PORT: "18789"
     volumes:
       # Named volume for /home/node so the Claude CLI install + its OAuth login
       # survive container recreation. The real volume name is set via the
@@ -21,6 +33,14 @@ services:
       - "${OPENCLAW_WORKSPACE_DIR:-./.openclaw-data/workspace}:/home/node/.openclaw/workspace"
       - "${OPENCLAW_AUTH_PROFILE_SECRET_DIR:-./.openclaw-data/auth-secrets}:/home/node/.config/openclaw"
   openclaw-cli:
+    environment:
+      # See the gateway service above: the CLI shares the gateway's network
+      # namespace and connects to 127.0.0.1:<OPENCLAW_GATEWAY_PORT>. That must
+      # be the in-container listen port (18789), NOT the host-published remap
+      # from .env — otherwise every CLI call (including the sync's spawn/relay
+      # verification) falls back to EMBEDDED mode and the completion event
+      # never reaches the coordinator.
+      OPENCLAW_GATEWAY_PORT: "18789"
     volumes:
       - "openclaw_home:/home/node"
       - "${OPENCLAW_CONFIG_DIR:-./.openclaw-data/config}:/home/node/.openclaw"
