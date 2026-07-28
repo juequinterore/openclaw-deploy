@@ -41,6 +41,29 @@ run_compiler() {
     | docker compose run -T --rm --entrypoint node openclaw-cli
 }
 
+# Block until the gateway is actually accepting connections, not just until an
+# arbitrary sleep elapses. If a verification one-shot connects before the
+# gateway's websocket is up, the CLI falls back to EMBEDDED mode, where
+# sessions_spawn completion events never route back to the coordinator — so the
+# spawn-relay check below can never pass. A fixed `sleep 5` guessed at this and
+# bites hardest on a cold VPS where startup is slower than the box where the
+# manifest was authored. Poll the same /healthz probe the compose healthcheck
+# uses, from inside the gateway's own container so we don't depend on the
+# host-published port (which differs from the in-container 18789). ~60s ceiling
+# (30 × 2s).
+wait_for_gateway() {
+  local i
+  for i in $(seq 1 30); do
+    if docker compose exec -T openclaw-gateway node -e \
+      "fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" \
+      >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 # Prints each error/warning array from a compiler result to stderr.
 print_issues() {
   local result="$1" key="$2" prefix="$3"
@@ -1040,8 +1063,15 @@ if [[ "${BUSY_AGENTS:-0}" -gt 0 && "${OPENCLAW_SYNC_FORCE_RESTART:-0}" != "1" ]]
   rollback "refusing to restart the gateway: $BUSY_AGENTS long-running agent process(es) are mid-run and a restart would kill them silently (their completion events would never fire). Re-run the sync when they finish, or force with OPENCLAW_SYNC_FORCE_RESTART=1."
 fi
 log "Restarting gateway to apply config (this interrupts any live sessions)"
-docker compose restart openclaw-gateway || rollback "gateway restart failed"
-sleep 5
+# `up -d` (recreate) rather than `restart`: it re-applies any changed compose
+# config (e.g. the OPENCLAW_GATEWAY_PORT environment pin in
+# docker-compose.extra.yml) to the running container, where `restart` would
+# reuse the old container with stale settings. Harmless when nothing changed.
+docker compose up -d openclaw-gateway || rollback "gateway restart failed"
+# Wait for the gateway to actually accept connections before verifying. A fixed
+# sleep here raced the restart: the check connected too early, the CLI fell to
+# embedded mode, and the spawn-relay completion check could never pass.
+wait_for_gateway || rollback "gateway did not become healthy (/healthz) within ~60s after restart — not verifying against a half-up gateway (would falsely fail via embedded fallback)."
 
 # --- 8. verify -------------------------------------------------------------
 # Every check below uses an explicit --session-key unique to this run. Without
@@ -1052,11 +1082,17 @@ sleep 5
 # reporting success while a genuinely fresh session hit `forbidden`.
 RUN_ID="syncverify-$$-$(date +%s)"
 
+# Every verify one-shot below runs with --no-deps: the gateway was already
+# brought up-to-date and confirmed healthy by wait_for_gateway just above, so
+# there is no reason for a `docker compose run openclaw-cli` to reconcile
+# (and potentially recreate/restart) it as a side effect. Defensive — it keeps
+# the running gateway untouched for the duration of the checks; the cli still
+# reaches it via network_mode: service:openclaw-gateway.
 log "Verifying each specialist responds (headless one-shot, fresh session)"
 for row in "${EFF_ROWS[@]}"; do
   [[ -z "$row" ]] && continue
   id=$(jq -r '.id' <<<"$row")
-  OUT=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+  OUT=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
     --session-key "agent:$id:$RUN_ID" --message "sync-agents smoke check" --json --timeout 60 2>&1) || true
   [[ "$OUT" == *'"winnerProvider"'* ]] || rollback "verification failed for agent '$id' — no response.
 $OUT"
@@ -1078,7 +1114,7 @@ if [[ -n "$FIRST_SEND_ID" ]]; then
   SEND_OK=0
   for attempt in 1 2; do
     SEND_TOKEN="SENDCHECK-$$-$(date +%s)"
-    SR=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+    SR=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
       --session-key "agent:$COORDINATOR_ID:$RUN_ID-send$attempt" --json --timeout 90 --message \
       "This is an automated sync verification, not a real request. Route it to the '$FIRST_SEND_ID' specialist using the generated send flow and relay its reply. Ask the specialist to reply with exactly: RELAY_OK $SEND_TOKEN" \
       2>&1) || true
@@ -1097,7 +1133,7 @@ fi
 if [[ -n "$FIRST_ID" ]]; then
   log "Verifying requester-aware spawn completion through '$FIRST_ID'"
   TOKEN="SYNCCHECK-$$-$(date +%s)"
-  CR=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+  CR=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
     --session-key "agent:$COORDINATOR_ID:$RUN_ID" --json --timeout 120 --message \
     "This is an automated sync verification of the background-dispatch plumbing, not a real request. For this check only, dispatch to the '$FIRST_ID' specialist using sessions_spawn (runtime=\"subagent\", mode=\"run\", cleanup=\"keep\") regardless of its dispatch mode, and do not append any dispatch requirements. The task for the specialist is: Reply with exactly: RELAY_OK $TOKEN" \
     2>&1) || true
