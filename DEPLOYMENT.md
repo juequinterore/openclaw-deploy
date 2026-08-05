@@ -748,6 +748,15 @@ The sync-owned enabling keys, verified against `openclaw config schema`:
 - **`agents.defaults.cliBackends.claude-cli.reliability.watchdog.resume.noOutputTimeoutMs`**
   — pinned to `180000` (180s) on every sync, raised from the runtime default
   to tolerate slower specialist turns without the watchdog killing a resume.
+- **`agents.list[main].name` / `.identity`** — from `coordinator.name` /
+  `coordinator.identity` in the manifest. `identity.name` drives the coordinator's
+  Slack/Discord `@mention` pattern; `identity.emoji` drives its ack-reaction.
+  Omitting `coordinator.identity` derives both from a leading emoji in
+  `coordinator.name` (e.g. `"🧭 Front Desk"` → mention `@Front Desk`, ack `🧭`).
+- **`$WORKSPACE_DIR/SOUL.md` and `/IDENTITY.md`** — regenerated alongside
+  `AGENTS.md` from `coordinator.soul`/`coordinator.identity` (a built-in
+  default router soul when `coordinator.soul` is omitted). See
+  `AGENTS-PLUGINS.md` §8 for the exact rendering rules.
 
 Routing is **prompt-driven**: the coordinator's `AGENTS.md` is **generated**
 from the manifest (routing table row per agent, from its `role`/`routeHint`) —
@@ -771,6 +780,44 @@ subagent job. `tools.agentToAgent.allow` also tightens from `["*"]` to explicit
 ids, and `session.agentToAgent.maxPingPongTurns` changes from `2` to `0`. The
 coordinator's hand-editable `AGENTS.md` becomes fully sync-owned (overwritten
 on every sync going forward).
+
+**Migrating to coordinator identity + soul (this release):** existing
+deployments gain `name` + `identity` on `agents.list[0]`, and get
+`SOUL.md`/`IDENTITY.md` written into `main`'s workspace for the first time.
+Consequences to expect on the next sync:
+
+- **`mentionPatterns` appear where there were none.** In a `requireMention`
+  Slack room the coordinator now answers to `@Front Desk` (or whatever
+  `coordinator.identity.name` resolves to) — this is the intended fix, but it
+  is a live behavior change worth announcing to users of that room.
+- **`ackReaction` starts firing** (🧭 by default) on inbound messages the
+  coordinator sees.
+- **Any hand-edits to `main`'s `SOUL.md`/`IDENTITY.md` are overwritten.** Since
+  those files were previously untracked stock scaffold (`SOUL.md` still saying
+  "You're not a chatbot... Have opinions", `IDENTITY.md` full of unfilled
+  placeholders), the sync backs up an existing `SOUL.md` to
+  `SOUL.md.pre-sync.bak` on its first overwrite **only if** it doesn't already
+  carry the sync's own `GENERATED` banner (i.e. only if it looks hand-edited).
+
+**Migrating to direct mode (this release) — read before your next sync if you
+run exactly one enabled agent:** `coordinator.mode` defaults to `"auto"`,
+which drops the coordinator entirely when exactly one agent is enabled — that
+agent starts talking to users directly. If your manifest currently has one
+enabled agent, **your next `./setup.sh --sync-agents` will flip you into
+direct mode** with no further action needed. Before that happens:
+
+- If the agent has a manifest `taskHint` (commonly a write-safety gate),
+  confirm the same rule is independently enforced in that agent's own
+  `workspace/AGENTS.md` — the manifest hint stops being injected in direct
+  mode. The sync's static lint warns loudly and prints the dropped hint text
+  verbatim so you can diff it.
+- If you are not ready for this flip yet (e.g. you haven't done the live
+  write-safety check for a payments/write-capable agent), pin
+  `coordinator: { mode: "always" }` in the manifest to keep the coordinator
+  present regardless of agent count, and switch to `"auto"` (or remove the
+  override) once you've validated it.
+- See `AGENTS-PLUGINS.md` §8.1 for the full mode matrix and what else direct
+  mode drops (relay tools, A2A, dispatch/thinking metadata).
 
 ### How the round-trip works
 
@@ -934,6 +981,26 @@ top-level `bindings` — fully deterministic. See
 `docs.openclaw.ai/channels/channel-routing` (the `team`/`channel`/`peer` tiers
 cover Slack).
 
+### Direct mode: no coordinator at all, vs `bindings`
+
+These solve two *different* problems, even though both end with "no
+coordinator in the loop" for some traffic:
+
+- **Direct mode** (`coordinator.mode`, `AGENTS-PLUGINS.md` §8.1) applies when
+  there is genuinely **one agent on the whole box**. That agent becomes
+  `agents.list[0]` with `default: true` and talks to users directly —
+  surface-agnostic (works the same on Slack, Discord, anywhere). Pick this
+  when you're not routing at all, just running a single specialist without
+  paying for an unused router hop.
+- **`bindings`** applies when you have **multiple agents** and want
+  deterministic per-channel/workspace/user routing instead of the
+  coordinator's content-based dispatch. The coordinator (or no coordinator, if
+  every channel is bound) stays out of it; `bindings` decides directly.
+
+Default (`coordinator.mode: "auto"`) picks direct mode automatically the
+moment your manifest drops to one enabled agent — see the migration note
+above if that's an unwanted surprise on your next sync.
+
 ### Or spawn ephemeral runs instead (`sessions_spawn`)
 
 The alternative to the relay pattern is subagent spawning: the coordinator calls
@@ -968,6 +1035,15 @@ See `docs.openclaw.ai/tools/subagents`.
   environment? Use the manifest's `disableSkills`/`denyTools` to narrow it for
   this box rather than editing the package — see "Capability subtraction" in
   `AGENTS-PLUGINS.md` §7.
+- **Identity drives real behavior, not just cosmetics:** `coordinator.identity.name`
+  and `.emoji` set the coordinator's `mentionPatterns`/`ackReaction` — changing
+  them changes how users address the bot in a `requireMention` room and
+  whether/how it acknowledges inbound messages. Review them like any other
+  routing-affecting config, not just branding.
+- **One agent, `mode: "auto"`:** if you're intentionally down to a single
+  enabled agent, decide whether you want direct mode (the default) or to keep
+  the coordinator (`mode: "always"`) — see "Direct mode: no coordinator at
+  all, vs `bindings`" above.
 
 ## Troubleshooting notes learned while setting this up
 
@@ -1051,6 +1127,25 @@ See `docs.openclaw.ai/tools/subagents`.
   `Use sessions_spawn with agentId "echo-bot" to run: echo banana` — a child
   completion event means the plumbing works and the remaining issue is
   persona/provider delivery.
+- **Coordinator has no name/avatar in Slack, or won't respond to `@mention`** —
+  `coordinator.identity` was never set (or was omitted with a `coordinator.name`
+  that doesn't start with an emoji, so nothing could be derived). Set
+  `coordinator.identity.name`/`.emoji` explicitly in the manifest and re-sync;
+  confirm the change landed with `docker compose run --rm openclaw-cli config
+  get agents.list` (look for `identity` on the `main` entry) and by checking
+  `.openclaw-data/workspace/IDENTITY.md` for the same values. A stale Slack
+  client cache of the bot's profile can also lag — try a different channel or
+  restart the Slack client if config looks correct but the UI doesn't update.
+- **My single agent still answers as a router / still expects `sessions_spawn`
+  to reach it** — you're most likely in a session created before the direct-mode
+  sync landed (persona/tool-policy is frozen at session creation, same root
+  cause as the stale-session entry above). Start a fresh session. If that still
+  doesn't help, confirm direct mode actually applied: `docker compose run --rm
+  openclaw-cli config get agents.list` should show exactly one entry, with
+  `default: true` and no `id: "main"` entry present. If `main` is still there,
+  check `coordinator.mode` in the manifest (an explicit `"always"` keeps the
+  coordinator on purpose) and how many agents are `enabled` — direct mode only
+  applies with exactly one.
 - **This repo has no application source, on purpose** — don't `git clone` the
   full `openclaw/openclaw` project expecting to find more here; everything
   needed to run is in this repo (the compose files plus your `.env`) alongside

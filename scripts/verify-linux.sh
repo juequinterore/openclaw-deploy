@@ -8,6 +8,11 @@
 #   1. npm ci as uid 1000 must create node_modules INSIDE workspace/   (ac51536)
 #   2. the gateway as uid 1000 must create sessions/ in agents/<id>/    (5bf5261)
 #      -- the PARENT of workspace/, not workspace/ itself.
+#   3. the coordinator's SOUL.md/IDENTITY.md, written by the HOST (root on a
+#      VPS) into the coordinator's default workspace/, must end up 1000:1000
+#      after sync-agents.sh's end-of-§6 chown -- same root-writes-then-chown
+#      sequence as the per-agent tree, but for the deployment's own default
+#      workspace instead of agents/<id>/ (PLAN-coordinator-identity-and-direct-mode.md §A.2).
 #
 # It does NOT exercise the full sync pipeline (manifest compile, gateway auth,
 # LLM verification) -- only the chown/ownership logic, which is the class of
@@ -38,11 +43,19 @@ ID=echo-bot
 AGENT_DIR="/data/agents/$ID"
 WS="$AGENT_DIR/workspace"
 SKILL="$WS/skills/demo/postprocess"
+COORD_WS="/data/workspace"
 
 # --- 1. Simulate the host copy: create the tree owned by ROOT (uid 0) --------
 # This is exactly what rsync/cp-as-root leaves on the VPS: intermediate dirs
 # (agents/$ID) AND workspace contents all owned by root, not uid 1000.
 mkdir -p "$SKILL"
+# The coordinator's default workspace, written directly by the host (sync-agents.sh
+# §6's AGENTS.md/SOUL.md/IDENTITY.md heredocs run as whatever ran the script --
+# root on a VPS), simulated the same way.
+mkdir -p "$COORD_WS"
+printf '<!-- GENERATED -->\n# SOUL.md\n' > "$COORD_WS/SOUL.md"
+printf '<!-- GENERATED -->\n# IDENTITY.md\n' > "$COORD_WS/IDENTITY.md"
+chown -R 0:0 "$COORD_WS"
 cat > "$SKILL/package.json" <<'PKG'
 { "name": "demo-postprocess", "version": "1.0.0", "dependencies": { "left-pad": "1.3.0" } }
 PKG
@@ -85,7 +98,21 @@ echo "ASSERT_OK npm_ci_node_modules"
 runuser -u node -- sh -euc "mkdir -p '$AGENT_DIR/sessions'" \
   || { echo "ASSERT_FAIL gateway_sessions_mkdir"; exit 1; }
 echo "ASSERT_OK gateway_sessions_mkdir"
+
+# --- 5. Coordinator persona files (§6's own chown -- sync-agents.sh's final
+# `chown -R 1000:1000 "$WORKSPACE_DIR"` after writing AGENTS.md/SOUL.md/
+# IDENTITY.md as the host user) must end up owned by uid 1000 too, exactly
+# like the per-agent tree above. Run the SAME conditional chown the script
+# uses (skip if already 1000:1000), then assert.
+if [ -n "$(find "$COORD_WS" ! -uid 1000 -print -quit 2>/dev/null)" ]; then
+  chown -R 1000:1000 "$COORD_WS"
+fi
+for f in SOUL.md IDENTITY.md; do
+  owner=$(stat -c '%u:%g' "$COORD_WS/$f")
+  [ "$owner" = "1000:1000" ] || { echo "ASSERT_FAIL coordinator_persona_ownership ($f is $owner)"; exit 1; }
+done
+echo "ASSERT_OK coordinator_persona_ownership"
 CONTAINER
 
-info "Both uid-1000 writes succeeded against the root-materialized tree."
+info "All uid-1000 writes succeeded against the root-materialized tree."
 pass "The Linux-root ownership sequence in sync-agents.sh works end-to-end."

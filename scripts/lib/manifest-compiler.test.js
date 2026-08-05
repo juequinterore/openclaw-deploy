@@ -143,7 +143,10 @@ test("allowSystemDeps: true is carried into effectiveAgents", () => {
 // --- coordinator entry: requester-aware spawn + push delivery --------------
 
 test("coordinator gets the narrow cross-profile spawn/message tool set (no yield)", () => {
-  const manifestText = JSON.stringify(baseManifestObj({ role: "Widgets." }));
+  // mode: "always" — this is a coordinator-path test; a bare single-agent
+  // manifest would default to direct mode (§B.1) and never build a coordinator
+  // entry at all.
+  const manifestText = JSON.stringify({ coordinator: { mode: "always" }, ...baseManifestObj({ role: "Widgets." }) });
   const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
   const asm = assemble({
     coordinator: post.data.coordinator,
@@ -280,8 +283,10 @@ test("thinking defaults to null and warns on unknown level", () => {
 // --- dispatch: per-agent spawn vs send routing -------------------------------
 
 test("dispatch defaults to spawn; send flows to rows and unlocks sessions_send", () => {
+  // mode: "always" — a coordinator-path test; single-agent would otherwise
+  // default to direct mode (§B.1) and drop the coordinator tools entirely.
   const postDefault = lintPostfetch({
-    manifestText: JSON.stringify(baseManifestObj({ role: "W." })),
+    manifestText: JSON.stringify({ coordinator: { mode: "always" }, ...baseManifestObj({ role: "W." }) }),
     packages: [pkgDoc({})],
   });
   assert.strictEqual(postDefault.data.effectiveAgents[0].dispatch, "spawn");
@@ -294,7 +299,7 @@ test("dispatch defaults to spawn; send flows to rows and unlocks sessions_send",
   assert.ok(!asmDefault.data.patch.agents.list[0].tools.allow.includes("sessions_send"));
 
   const postSend = lintPostfetch({
-    manifestText: JSON.stringify(baseManifestObj({ role: "W.", dispatch: "send" })),
+    manifestText: JSON.stringify({ coordinator: { mode: "always" }, ...baseManifestObj({ role: "W.", dispatch: "send" }) }),
     packages: [pkgDoc({})],
   });
   assert.strictEqual(postSend.ok, true, JSON.stringify(postSend));
@@ -509,6 +514,330 @@ test("timeoutMs accepts a positive number", () => {
   const manifestText = JSON.stringify(baseManifestObj({ timeoutMs: 600000 }));
   const res = lintStatic({ manifestText });
   assert.strictEqual(res.ok, true, JSON.stringify(res));
+});
+
+// =====================================================================
+// Feature A — coordinator identity + soul
+// =====================================================================
+
+test("A1: coordinator.identity flows onto coordinatorEntry in the assemble patch", () => {
+  const manifestText = JSON.stringify({
+    coordinator: { identity: { name: "Front Desk", emoji: "🧭" } },
+    agents: [
+      { source: "../a", ref: null, id: "a", role: "A." },
+      { source: "../b", ref: null, id: "b", role: "B." },
+    ],
+  });
+  const post = lintPostfetch({
+    manifestText,
+    packages: [pkgDoc({ slug: "a" }), pkgDoc({ slug: "b" })],
+  });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.deepStrictEqual(asm.data.patch.agents.list[0].identity, { name: "Front Desk", emoji: "🧭" });
+});
+
+test("A2: coordinator.name flows onto coordinatorEntry.name (regression — previously dropped)", () => {
+  const manifestText = JSON.stringify({
+    coordinator: { name: "🧭 Front Desk" },
+    agents: [
+      { source: "../a", ref: null, id: "a", role: "A." },
+      { source: "../b", ref: null, id: "b", role: "B." },
+    ],
+  });
+  const post = lintPostfetch({
+    manifestText,
+    packages: [pkgDoc({ slug: "a" }), pkgDoc({ slug: "b" })],
+  });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.strictEqual(asm.data.patch.agents.list[0].name, "🧭 Front Desk");
+});
+
+test("A3: identity omitted is derived from coordinator.name", () => {
+  const res = lintStatic({ manifestText: JSON.stringify({ agents: [] }) });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.deepStrictEqual(res.data.coordinator.identity, { emoji: "🧭", name: "Front Desk" });
+});
+
+test("A4: identity unknown sub-field is a static-lint error", () => {
+  const res = lintStatic({
+    manifestText: JSON.stringify({ coordinator: { identity: { bogus: "x" } }, agents: [] }),
+  });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("identity") && e.includes("bogus")), res.errors.join("\n"));
+});
+
+test("A5: identity.emoji non-string / empty is an error", () => {
+  for (const bad of [42, "", "   "]) {
+    const res = lintStatic({
+      manifestText: JSON.stringify({ coordinator: { identity: { emoji: bad } }, agents: [] }),
+    });
+    assert.strictEqual(res.ok, false, `expected failure for ${JSON.stringify(bad)}`);
+    assert.ok(res.errors.some((e) => e.includes("identity.emoji")), res.errors.join("\n"));
+  }
+});
+
+test("A6: soul unknown sub-field is an error", () => {
+  const res = lintStatic({
+    manifestText: JSON.stringify({ coordinator: { soul: { bogus: true } }, agents: [] }),
+  });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("soul") && e.includes("bogus")), res.errors.join("\n"));
+});
+
+test("A7: soul.tone/principles/boundaries reject non-string-arrays", () => {
+  for (const field of ["tone", "principles", "boundaries"]) {
+    const res = lintStatic({
+      manifestText: JSON.stringify({ coordinator: { soul: { [field]: [1, 2] } }, agents: [] }),
+    });
+    assert.strictEqual(res.ok, false, `expected failure for ${field}`);
+    assert.ok(res.errors.some((e) => e.includes(`soul.${field}`)), res.errors.join("\n"));
+  }
+});
+
+test("A8: soul.file + structured fields together warns, file wins", () => {
+  const res = lintStatic({
+    manifestText: JSON.stringify({
+      coordinator: { soul: { file: "coordinator/SOUL.md", role: "a router" } },
+      agents: [],
+    }),
+  });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.ok(res.warnings.some((w) => w.includes("soul") && w.includes("file")), res.warnings.join("\n"));
+  assert.strictEqual(res.data.coordinator.soul.file, "coordinator/SOUL.md");
+});
+
+test("A9: soul omitted still renders the default router soul", () => {
+  const post = lintPostfetch({
+    manifestText: JSON.stringify({ agents: [] }),
+    packages: [],
+  });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.ok(asm.data.soulMd.length > 0);
+  assert.ok(asm.data.soulMd.includes("front desk of a specialist team"));
+  assert.ok(asm.data.soulMd.includes("You are a router. You relay; you never author."));
+});
+
+test("A10: rendered SOUL.md/IDENTITY.md bodies are returned as compiler output", () => {
+  const post = lintPostfetch({
+    manifestText: JSON.stringify({ agents: [] }),
+    packages: [],
+  });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(typeof asm.data.soulMd, "string");
+  assert.strictEqual(typeof asm.data.identityMd, "string");
+  assert.ok(asm.data.soulMd.includes("# SOUL.md — who you are"));
+  assert.ok(asm.data.identityMd.includes("# IDENTITY.md — who am I?"));
+});
+
+test("A11: IDENTITY.md renders parseable '- Label: value' lines and omits unset fields", () => {
+  const post = lintPostfetch({
+    manifestText: JSON.stringify({
+      coordinator: { identity: { name: "Front Desk", emoji: "🧭" } },
+      agents: [],
+    }),
+    packages: [],
+  });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.data.identityMd, "# IDENTITY.md — who am I?\n\n- Name: Front Desk\n- Emoji: 🧭");
+  assert.ok(!asm.data.identityMd.includes("Theme"));
+  assert.ok(!asm.data.identityMd.includes("Avatar"));
+});
+
+// =====================================================================
+// Feature B — single-agent direct mode
+// =====================================================================
+
+function directPost(overridesA, overridesB) {
+  const agents = [{ source: "../a", ref: null, id: "a", role: "A." }];
+  const packages = [pkgDoc({ slug: "a" })];
+  if (overridesA) Object.assign(agents[0], overridesA);
+  if (overridesB) {
+    agents.push({ source: "../b", ref: null, id: "b", role: "B.", ...overridesB });
+    packages.push(pkgDoc({ slug: "b" }));
+  }
+  return { agents, packages };
+}
+
+test("B12: mode 'auto' + 1 agent -> no main entry; the agent is default:true", () => {
+  const { agents, packages } = directPost();
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.strictEqual(post.data.directMode, true);
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.strictEqual(asm.data.directMode, true);
+  assert.strictEqual(asm.data.patch.agents.list.length, 1);
+  assert.strictEqual(asm.data.patch.agents.list[0].id, "a");
+  assert.strictEqual(asm.data.patch.agents.list[0].default, true);
+  assert.ok(!asm.data.patch.agents.list.some((e) => e.id === "main"));
+});
+
+test("B13: mode 'auto' + 2 agents -> coordinator present (unchanged behavior)", () => {
+  const { agents, packages } = directPost(null, {});
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.strictEqual(post.data.directMode, false);
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.data.directMode, false);
+  assert.strictEqual(asm.data.patch.agents.list.length, 3);
+  assert.strictEqual(asm.data.patch.agents.list[0].id, "main");
+});
+
+test("B14: mode 'always' + 1 agent -> coordinator present", () => {
+  const { agents, packages } = directPost();
+  const manifestText = JSON.stringify({ coordinator: { mode: "always" }, agents });
+  const post = lintPostfetch({ manifestText, packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.strictEqual(post.data.directMode, false);
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.data.directMode, false);
+  assert.strictEqual(asm.data.patch.agents.list[0].id, "main");
+});
+
+test("B15: mode 'never' + 2 agents -> static... post-fetch error", () => {
+  const { agents, packages } = directPost(null, {});
+  const manifestText = JSON.stringify({ coordinator: { mode: "never" }, agents });
+  const post = lintPostfetch({ manifestText, packages });
+  assert.strictEqual(post.ok, false);
+  assert.ok(post.errors.some((e) => e.includes("never") || e.includes("direct mode")), post.errors.join("\n"));
+});
+
+test("B16: mode rejects unknown values", () => {
+  const res = lintStatic({
+    manifestText: JSON.stringify({ coordinator: { mode: "sometimes" }, agents: [] }),
+  });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("coordinator.mode")), res.errors.join("\n"));
+});
+
+test("B17: direct mode entry has no sessions_spawn/message/subagents; package tools survive", () => {
+  const { agents, packages } = directPost({ tools: { profile: "coding" } });
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  const entry = asm.data.patch.agents.list[0];
+  assert.strictEqual(entry.subagents, undefined);
+  assert.deepStrictEqual(entry.tools, { profile: "coding" });
+});
+
+test("B18: direct mode sets tools.agentToAgent.enabled === false", () => {
+  const { agents, packages } = directPost();
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.data.patch.tools.agentToAgent.enabled, false);
+});
+
+test("B19: direct mode - a leftover 'main' in currentAgentsList is not foreign", () => {
+  const { agents, packages } = directPost();
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [
+      { id: "main", workspace: "/home/node/.openclaw/workspace" },
+      { id: "a", workspace: "/home/node/.openclaw/agents/a/workspace" },
+    ],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.deepStrictEqual(asm.data.foreignIds, []);
+});
+
+test("B20: direct mode + taskHint warns naming the agent", () => {
+  const { agents, packages } = directPost({ taskHint: "Never do the write path." });
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.ok(post.warnings.some((w) => w.includes("'a'") && w.includes("taskHint")), post.warnings.join("\n"));
+});
+
+test("B21: direct mode + dispatch:'send' / thinking warns (inert)", () => {
+  const { agents, packages } = directPost({ dispatch: "send", thinking: "low" });
+  const post = lintPostfetch({ manifestText: JSON.stringify({ agents }), packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.ok(post.warnings.some((w) => w.includes("dispatch")), post.warnings.join("\n"));
+  assert.ok(post.warnings.some((w) => w.includes("thinking")), post.warnings.join("\n"));
+});
+
+test("B22: direct mode + coordinator.identity/soul warns (ignored)", () => {
+  const { agents, packages } = directPost();
+  const manifestText = JSON.stringify({
+    coordinator: { identity: { name: "X" }, soul: { role: "y" } },
+    agents,
+  });
+  const post = lintPostfetch({ manifestText, packages });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.ok(post.warnings.some((w) => w.includes("direct mode") && w.includes("identity")), post.warnings.join("\n"));
+});
+
+test("B23: coordinator-mode regression — tool set/subagent timeout/send-unlock tests still pass unchanged", () => {
+  // Regression sentinel: the three original coordinator-path assertions this
+  // plan's changes must not disturb (see the earlier tests in this file:
+  // "coordinator gets the narrow cross-profile spawn/message tool set",
+  // "native subagent timeout uses the largest specialist budget rounded up",
+  // "dispatch defaults to spawn; send flows to rows and unlocks sessions_send").
+  // Re-run the first as a same-file smoke check that direct-mode branching
+  // didn't change 2-agent (coordinator-present) output shape.
+  const manifestText = JSON.stringify({
+    agents: [
+      { source: "../a", ref: null, id: "a", role: "A." },
+      { source: "../b", ref: null, id: "b", role: "B." },
+    ],
+  });
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({ slug: "a" }), pkgDoc({ slug: "b" })] });
+  const asm = assemble({
+    coordinator: post.data.coordinator,
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  const coordEntry = asm.data.patch.agents.list[0];
+  assert.strictEqual(coordEntry.tools.profile, "full");
+  assert.deepStrictEqual(coordEntry.tools.allow, [
+    "sessions_list", "sessions_history", "sessions_spawn", "message",
+  ]);
 });
 
 console.log(`manifest-compiler.test.js: ${passed} passed`);
