@@ -297,13 +297,17 @@ fi
 # --- 10. Claude login monitoring (on by default, no separate step) --------
 # Installs a host crontab entry running scripts/check-claude-login.sh every 5
 # minutes so a dead Claude CLI login gets caught without anyone remembering
-# to wire this up separately. The check script itself fails loudly (visible
-# in cron's mail/log) if SLACK_BOT_TOKEN/SLACK_ALERT_CHANNEL_ID aren't set —
-# that failure IS the signal to finish Slack setup, mirroring how step 9
-# above treats Slack itself as skip-if-absent rather than blocking setup.sh.
+# to wire this up separately.
+#
 # Keyed by SCRIPT_DIR so multiple deployments on the same host each get their
 # own line; idempotent via grep -F before appending (re-running setup.sh
 # never duplicates the entry).
+#
+# The log dir is created BEFORE the cron line is installed: cron's shell needs
+# it to exist to open the >> redirect, and the check script only mkdir -p's it
+# at the very end of a successful run. Without this a first-run failure is
+# invisible everywhere except syslog.
+mkdir -p "$SCRIPT_DIR/.openclaw-data"
 CRON_CMD="cd '$SCRIPT_DIR' && ./scripts/check-claude-login.sh >> '$SCRIPT_DIR/.openclaw-data/claude-login-check.log' 2>&1"
 CRON_LINE="*/5 * * * * $CRON_CMD"
 if command -v crontab >/dev/null 2>&1; then
@@ -312,6 +316,25 @@ if command -v crontab >/dev/null 2>&1; then
   else
     log "Installing Claude login monitor in crontab (every 5 min, see scripts/check-claude-login.sh)"
     { crontab -l 2>/dev/null || true; echo "$CRON_LINE"; } | crontab -
+  fi
+
+  # Prove the alert path works NOW rather than discovering months later that
+  # every tick has been dying into a log nobody reads. A monitor that cannot
+  # reach its channel is worse than no monitor: it looks installed and its
+  # silence is indistinguishable from "all healthy". Non-fatal by design —
+  # Slack config may legitimately come after setup.sh — but loud.
+  if [[ -z "${SLACK_ALERT_CHANNEL_ID:-}" ]]; then
+    log "WARNING: SLACK_ALERT_CHANNEL_ID is not set in .env — the login monitor is installed but CANNOT ALERT."
+    log "         Set it (channel ID like C0123ABCD, and invite the bot), then verify with:"
+    log "         ./scripts/check-claude-login.sh --test"
+  else
+    log "Verifying the Claude login monitor can actually post to Slack"
+    if "$SCRIPT_DIR/scripts/check-claude-login.sh" --test; then
+      log "Claude login monitor verified end-to-end."
+    else
+      log "WARNING: the login monitor could not post to Slack (error above). It is installed but WILL NOT ALERT until that is fixed."
+      log "         Re-verify with: ./scripts/check-claude-login.sh --test"
+    fi
   fi
 else
   log "WARNING: crontab not found — skipping automatic Claude login monitor install. Wire scripts/check-claude-login.sh into your own scheduler."
