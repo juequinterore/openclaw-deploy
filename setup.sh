@@ -318,6 +318,19 @@ if command -v crontab >/dev/null 2>&1; then
     { crontab -l 2>/dev/null || true; echo "$CRON_LINE"; } | crontab -
   fi
 
+  # Daily liveness heartbeat. Separate cron line from the 5-minute check so its
+  # cadence is independent: the check must be frequent and silent-when-healthy,
+  # the heartbeat must be rare and always-speaks. Without it, a monitor that
+  # stopped running entirely looks exactly like a healthy one.
+  HB_CMD="cd '$SCRIPT_DIR' && ./scripts/claude-login-heartbeat.sh >> '$SCRIPT_DIR/.openclaw-data/claude-login-check.log' 2>&1"
+  HB_LINE="0 14 * * * $HB_CMD"
+  if crontab -l 2>/dev/null | grep -qF "$HB_CMD"; then
+    log "Claude login heartbeat already in crontab, skipping"
+  else
+    log "Installing daily Claude login heartbeat in crontab (14:00 host time)"
+    { crontab -l 2>/dev/null || true; echo "$HB_LINE"; } | crontab -
+  fi
+
   # Prove the alert path works NOW rather than discovering months later that
   # every tick has been dying into a log nobody reads. A monitor that cannot
   # reach its channel is worse than no monitor: it looks installed and its

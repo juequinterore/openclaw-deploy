@@ -532,6 +532,65 @@ delegated tool authority. Consider allowlisting/mention-gating
 (`docs.openclaw.ai/gateway/security`) if that's not desired for your
 workspace.
 
+### Monitoring the Claude CLI login
+
+The Claude CLI login inside the container can expire or be revoked, and when it
+does every agent silently stops being able to think. `setup.sh` installs two
+host crontab entries for this (no separate step, on by default):
+
+| Script | Cadence | Speaks when |
+| --- | --- | --- |
+| `scripts/check-claude-login.sh` | every 5 min | only on a state **transition** (ok→down, down→ok) |
+| `scripts/claude-login-heartbeat.sh` | daily 14:00 | always — it's the liveness signal |
+
+Both run from the **host**, not inside the gateway: if the thing that died is
+Claude auth, an in-gateway agent that needs Claude to reason can't be trusted to
+check on it.
+
+Requires in `.env`: `SLACK_BOT_TOKEN` (already set if you wired up Slack above)
+and `SLACK_ALERT_CHANNEL_ID` — a channel **ID** like `C0123ABCD` (Slack's "Copy
+channel ID", not a `#name`), with the bot invited via `/invite @your-bot`. A user
+ID (`U…`) also works for a DM, but only if the token carries the `im:write`
+scope, and a bot DM is easy to miss for a once-per-outage alert — prefer a
+channel.
+
+**Prove it works without waiting for an outage:**
+```bash
+./scripts/check-claude-login.sh --test   # posts a test message; non-zero if it doesn't land
+```
+`setup.sh` runs this for you at install time and warns loudly if it fails, rather
+than leaving a monitor whose silence is indistinguishable from health.
+
+**Is it actually running?**
+```bash
+crontab -l | grep claude-login                      # both lines installed?
+tail -20 .openclaw-data/claude-login-check.log      # newest entry within ~5 min?
+grep -E 'ERROR|WARNING' .openclaw-data/claude-login-check.log | tail
+cat .openclaw-data/claude-login-state               # ok | down
+```
+Note the crontab is **per-user** — check it as the user that ran `setup.sh`
+(often `root`). Cron's `PATH` is minimal (roughly `/usr/bin:/bin`), so if
+`docker`, `jq` or `curl` live elsewhere the log will show `command not found`
+even though the same command works in your shell.
+
+**How delivery failures are handled.** The state file is committed *only* after a
+required alert is confirmed delivered (`ok:true` from Slack). If Slack rejects
+it — bad token, uninvited bot, missing scope — the transition stays uncommitted
+and the next tick retries, so the alert lands as soon as the config is fixed.
+Slack's own error code is logged with a targeted hint. (This was a real bug: a
+DOWN alert hit `missing_scope`, state was committed anyway, and every later tick
+saw `down→down` and never tried again — the alert was lost for the whole outage.)
+
+A failed `docker compose run` reports as a third state, `unreachable`, which
+never alerts and never commits — a stopped stack during your own deploy won't
+page you, and won't erase a pending down-transition.
+
+**When the login is down**, the fix is:
+```bash
+docker compose run --rm -it --entrypoint sh openclaw-cli -lc \
+  '/home/node/.local/bin/claude auth login'
+```
+
 ## Running multiple agents on one host
 
 One deployment runs one agent. To run several **independent** agents (e.g. each
