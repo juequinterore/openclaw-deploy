@@ -213,14 +213,26 @@ docker compose restart openclaw-gateway
 sleep 5
 
 # --- 8. Verify end to end --------------------------------------------------
+# Resolve the actual default/first agent id rather than hardcoding "main": a
+# re-run of this script against an already-synced deployment can find "main"
+# genuinely absent from agents.list — direct mode (AGENTS-PLUGINS.md §8.1)
+# drops the coordinator entirely when exactly one specialist is enabled, so a
+# single-agent deployment's agents.list[0] is that specialist, not "main".
+# Falls back to "main" only when agents.list is still empty (the fresh-onboard
+# case, before any --sync-agents has ever run).
 log "Running end-to-end verification"
+VERIFY_AGENT_ID=$(docker compose run --rm openclaw-cli config get 'agents.list[0].id' 2>/dev/null \
+  | tr -d '"[:space:]') || true
+if [[ -z "$VERIFY_AGENT_ID" || "$VERIFY_AGENT_ID" == "null" ]]; then
+  VERIFY_AGENT_ID="main"
+fi
 RESULT=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
-  --agent main --message "Reply with exactly: SETUP_SCRIPT_OK" --json --timeout 60) || true
+  --agent "$VERIFY_AGENT_ID" --message "Reply with exactly: SETUP_SCRIPT_OK" --json --timeout 60) || true
 
 if [[ "$RESULT" == *'"winnerProvider": "claude-cli"'* && "$RESULT" == *'SETUP_SCRIPT_OK'* ]]; then
-  log "SUCCESS — agent responded correctly via claude-cli."
+  log "SUCCESS — agent '$VERIFY_AGENT_ID' responded correctly via claude-cli."
 else
-  fail "Verification failed. Full output:
+  fail "Verification failed (agent '$VERIFY_AGENT_ID'). Full output:
 $RESULT"
 fi
 
