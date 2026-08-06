@@ -294,7 +294,30 @@ else
   log "No SLACK_BOT_TOKEN/SLACK_APP_TOKEN in .env, skipping Slack setup (see 'Wire up Slack' in DEPLOYMENT.md)"
 fi
 
-# --- 10. Optional: sync pluggable agents behind the coordinator -----------
+# --- 10. Claude login monitoring (on by default, no separate step) --------
+# Installs a host crontab entry running scripts/check-claude-login.sh every 5
+# minutes so a dead Claude CLI login gets caught without anyone remembering
+# to wire this up separately. The check script itself fails loudly (visible
+# in cron's mail/log) if SLACK_BOT_TOKEN/SLACK_ALERT_CHANNEL_ID aren't set —
+# that failure IS the signal to finish Slack setup, mirroring how step 9
+# above treats Slack itself as skip-if-absent rather than blocking setup.sh.
+# Keyed by SCRIPT_DIR so multiple deployments on the same host each get their
+# own line; idempotent via grep -F before appending (re-running setup.sh
+# never duplicates the entry).
+CRON_CMD="cd '$SCRIPT_DIR' && ./scripts/check-claude-login.sh >> '$SCRIPT_DIR/.openclaw-data/claude-login-check.log' 2>&1"
+CRON_LINE="*/5 * * * * $CRON_CMD"
+if command -v crontab >/dev/null 2>&1; then
+  if crontab -l 2>/dev/null | grep -qF "$CRON_CMD"; then
+    log "Claude login monitor already in crontab, skipping"
+  else
+    log "Installing Claude login monitor in crontab (every 5 min, see scripts/check-claude-login.sh)"
+    { crontab -l 2>/dev/null || true; echo "$CRON_LINE"; } | crontab -
+  fi
+else
+  log "WARNING: crontab not found — skipping automatic Claude login monitor install. Wire scripts/check-claude-login.sh into your own scheduler."
+fi
+
+# --- 11. Optional: sync pluggable agents behind the coordinator -----------
 if [[ "$SYNC_AGENTS" -eq 1 ]]; then
   log "Syncing agents (agents.manifest.json5)"
   if [[ "${#PRUNE_ARGS[@]}" -gt 0 ]]; then
