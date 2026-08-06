@@ -321,6 +321,44 @@ test("dispatch rejects values other than spawn/send", () => {
   assert.ok(post.errors.some((e) => e.includes("dispatch")), post.errors.join("\n"));
 });
 
+// --- tools.alsoAllow: additive grant on top of profile (not a replacement) ---
+
+test("tools.alsoAllow must be an array of non-empty strings (static)", () => {
+  for (const bad of ["message", 42, [1, 2], [""]]) {
+    const text = JSON.stringify(baseManifestObj({ tools: { profile: "coding", alsoAllow: bad } }));
+    const res = lintStatic({ manifestText: text });
+    assert.strictEqual(res.ok, false, `expected failure for ${JSON.stringify(bad)}`);
+    assert.ok(res.errors.some((e) => e.includes("alsoAllow")), res.errors.join("\n"));
+  }
+});
+
+test("tools.alsoAllow flows through to the effective agent's tools, alongside profile", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ tools: { profile: "coding", alsoAllow: ["message"] } }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.deepStrictEqual(post.data.effectiveAgents[0].tools, { profile: "coding", alsoAllow: ["message"] });
+});
+
+test("tools.alsoAllow reaches the assembled specialist entry unchanged (does not replace profile)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ tools: { profile: "coding", alsoAllow: ["message"] }, role: "W." }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  const asm = assemble({
+    coordinator: { ...COORDINATOR_DEFAULTS, mode: "never" },
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  const entry = asm.data.patch.agents.list[0];
+  assert.deepStrictEqual(entry.tools, { profile: "coding", alsoAllow: ["message"] });
+});
+
+test("tools.alsoAllow omitted stays omitted (no empty-array residue)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ tools: { profile: "coding" } }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.strictEqual(post.data.effectiveAgents[0].tools.alsoAllow, undefined);
+});
+
 // --- regression: existing behavior (env, assemble) stays intact -----------
 
 test("regression: env required/optional validation still works", () => {

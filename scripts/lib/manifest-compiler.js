@@ -56,7 +56,17 @@ const KNOWN_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high"
 const MANIFEST_AGENT_FIELDS = new Set([...PACKAGE_FIELDS, ...MANIFEST_ONLY_FIELDS]);
 const MANIFEST_TOP_FIELDS = new Set(["coordinator", "agents"]);
 const COORDINATOR_FIELDS = new Set(["id", "name", "maxPingPongTurns", "defaultTimeoutMs", "identity", "soul", "mode"]);
-const TOOLS_REQUEST_FIELDS = new Set(["profile"]);
+// `alsoAllow` merges ON TOP of `profile`'s default tool set (per the gateway's
+// own config schema: "Extra tool allowlist entries merged on top of the
+// selected tool profile"). This is deliberately separate from a bare `allow`
+// (which the schema documents as "replaces profile-derived defaults wholesale"
+// — used for the coordinator's OWN absolute allowlist, §8/assemble()) because
+// a specialist entry's `tools.profile` request already came from its package;
+// `alsoAllow` lets the DEPLOYER grant one extra tool (e.g. `message`, for a
+// direct-mode agent that must attach its own files with no coordinator to do
+// it) without having to enumerate and keep in sync every tool the package's
+// chosen profile already grants.
+const TOOLS_REQUEST_FIELDS = new Set(["profile", "alsoAllow"]);
 const IDENTITY_FIELDS = new Set(["name", "theme", "emoji", "avatar"]);
 const COORDINATOR_SOUL_FIELDS = new Set(["role", "tone", "principles", "boundaries", "file"]);
 const COORDINATOR_MODES = new Set(["auto", "always", "never"]);
@@ -449,7 +459,12 @@ function parseManifest(manifestText) {
 
     if (entry.tools !== undefined) {
       if (!isPlainObject(entry.tools)) errors.push(`${label}: 'tools' must be an object`);
-      else errors.push(...unknownFieldErrors(entry.tools, TOOLS_REQUEST_FIELDS, `${label}.tools`));
+      else {
+        errors.push(...unknownFieldErrors(entry.tools, TOOLS_REQUEST_FIELDS, `${label}.tools`));
+        if (entry.tools.alsoAllow !== undefined && !isStringArray(entry.tools.alsoAllow)) {
+          errors.push(`${label}: 'tools.alsoAllow' must be an array of (non-empty) strings`);
+        }
+      }
     }
     if (entry.identity !== undefined) {
       if (!isPlainObject(entry.identity)) errors.push(`${label}: 'identity' must be an object`);
@@ -636,7 +651,12 @@ function lintPostfetch(input) {
 
     if (effective.tools !== undefined) {
       if (!isPlainObject(effective.tools)) errors.push(`${label}: effective 'tools' must be an object`);
-      else errors.push(...unknownFieldErrors(effective.tools, TOOLS_REQUEST_FIELDS, `${label} effective tools`));
+      else {
+        errors.push(...unknownFieldErrors(effective.tools, TOOLS_REQUEST_FIELDS, `${label} effective tools`));
+        if (effective.tools.alsoAllow !== undefined && !isStringArray(effective.tools.alsoAllow)) {
+          errors.push(`${label}: effective 'tools.alsoAllow' must be an array of (non-empty) strings`);
+        }
+      }
     }
     if (effective.identity !== undefined && !isPlainObject(effective.identity)) {
       errors.push(`${label}: effective 'identity' must be an object`);
@@ -659,6 +679,9 @@ function lintPostfetch(input) {
 
     const tools = {};
     if (effective.tools && effective.tools.profile) tools.profile = effective.tools.profile;
+    if (effective.tools && Array.isArray(effective.tools.alsoAllow) && effective.tools.alsoAllow.length) {
+      tools.alsoAllow = effective.tools.alsoAllow;
+    }
     if (denyTools.length) tools.deny = denyTools;
 
     const timeoutMs = ov.timeoutMs !== undefined ? ov.timeoutMs : coordinator.defaultTimeoutMs;
