@@ -336,7 +336,12 @@ if command -v crontab >/dev/null 2>&1; then
   # reach its channel is worse than no monitor: it looks installed and its
   # silence is indistinguishable from "all healthy". Non-fatal by design —
   # Slack config may legitimately come after setup.sh — but loud.
-  if [[ -z "${SLACK_ALERT_CHANNEL_ID:-}" ]]; then
+  #
+  # Inspect the FILE, not this shell's environment: setup.sh never sources
+  # .env (only the containers do, via env_file), so ${SLACK_ALERT_CHANNEL_ID}
+  # is always empty here and would report a set variable as missing. Same
+  # grep-the-file pattern as the required-vars check and the Slack step above.
+  if ! grep -qE '^SLACK_ALERT_CHANNEL_ID=.+' .env; then
     log "WARNING: SLACK_ALERT_CHANNEL_ID is not set in .env — the login monitor is installed but CANNOT ALERT."
     log "         Set it (channel ID like C0123ABCD, and invite the bot), then verify with:"
     log "         ./scripts/check-claude-login.sh --test"
