@@ -581,9 +581,16 @@ Slack's own error code is logged with a targeted hint. (This was a real bug: a
 DOWN alert hit `missing_scope`, state was committed anyway, and every later tick
 saw `down→down` and never tried again — the alert was lost for the whole outage.)
 
-A failed `docker compose run` reports as a third state, `unreachable`, which
-never alerts and never commits — a stopped stack during your own deploy won't
-page you, and won't erase a pending down-transition.
+There's a third state, `unreachable`, for when the check gets **no parseable
+answer at all** (no `loggedIn` field in stdout) — a stopped stack, a missing
+image, `docker` absent from cron's `PATH`. It never alerts and never commits, so
+your own deploys won't page you and won't erase a pending down-transition.
+
+State is decided by the `loggedIn` field, deliberately **not** by the exit code:
+`claude auth status` exits non-zero when logged out — exactly what must be
+alerted on — and Compose writes routine `Container … Created` progress to
+stderr, so neither is evidence of failure. An earlier version classified on the
+exit code and went silent on a real logout.
 
 **When the login is down**, the fix is:
 ```bash

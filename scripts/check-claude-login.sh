@@ -16,10 +16,13 @@
 # scope) swallow the alert permanently for that outage: state flips to "down",
 # every later tick sees down->down, and no post is ever attempted again.
 #
-# Three states, not two: "unreachable" is distinct from "down". A failed
-# `docker compose run` (stack stopped, image gone, docker not on PATH) tells us
-# nothing about Claude auth, so it must not masquerade as a login failure and
-# page someone mid-deploy.
+# Three states, not two: "unreachable" is distinct from "down". A stopped stack,
+# a missing image, or docker absent from cron's PATH tells us nothing about
+# Claude auth, so it must not masquerade as a login failure and page someone
+# mid-deploy. Classification is driven by the loggedIn field in stdout, NOT by
+# the exit code: `claude auth status` exits non-zero when logged out (the very
+# thing we must alert on), and Compose writes routine progress lines to stderr,
+# so neither signal can be trusted to mean "failed".
 #
 # Requires in .env: SLACK_BOT_TOKEN (xoxb-...), SLACK_ALERT_CHANNEL_ID —
 # normally a channel ID (C0123ABCD) with the bot invited; a user ID (U...)
@@ -98,23 +101,44 @@ fi
 
 # Distinguish "auth says logged out" from "we couldn't ask". Capture stderr so
 # a docker failure is diagnosable in the log instead of silently discarded.
-DOCKER_ERR=""
-if STATUS_JSON=$(docker compose run --rm --entrypoint sh openclaw-cli -lc \
-  '/home/node/.local/bin/claude auth status' 2>/tmp/claude-login-docker-err); then
-  DOCKER_OK=1
-else
-  DOCKER_OK=0
-  DOCKER_ERR="$(cat /tmp/claude-login-docker-err 2>/dev/null || true)"
-  STATUS_JSON=""
-fi
-rm -f /tmp/claude-login-docker-err
+STDERR_FILE="$(mktemp "${TMPDIR:-/tmp}/claude-login-stderr.XXXXXX")"
+trap 'rm -f "$STDERR_FILE"' EXIT
 
-if [[ "$DOCKER_OK" -eq 0 ]]; then
-  CURRENT_STATE="unreachable"
-elif [[ "$STATUS_JSON" == *'"loggedIn": true'* ]]; then
+STATUS_JSON=$(docker compose run --rm --entrypoint sh openclaw-cli -lc \
+  '/home/node/.local/bin/claude auth status' 2>"$STDERR_FILE") || true
+DOCKER_ERR="$(cat "$STDERR_FILE" 2>/dev/null || true)"
+
+# Classify on the PAYLOAD, never on the exit code. `claude auth status` exits
+# non-zero when logged out — which is precisely the condition we must alert on —
+# so treating any non-zero exit as "couldn't reach it" made the monitor go
+# silent on a real logout. (Observed live: a deliberate logout logged
+# "unreachable" and never alerted.) Compose also writes its routine
+# "Container ... Created" progress to stderr, so a non-empty stderr is not
+# evidence of failure either.
+#
+# "unreachable" is therefore reserved for the case where we got NO parseable
+# answer at all: no loggedIn field in stdout. That covers a stopped stack,
+# docker missing from cron's PATH, or an image that won't start — none of which
+# say anything about auth.
+LOGGED_IN=""
+if [[ -n "$STATUS_JSON" ]]; then
+  LOGGED_IN=$(printf '%s' "$STATUS_JSON" | jq -r '.loggedIn // empty' 2>/dev/null || true)
+  # Fall back to substring matching if stdout carried extra noise around the
+  # JSON and jq couldn't parse the whole thing.
+  if [[ -z "$LOGGED_IN" ]]; then
+    case "$STATUS_JSON" in
+      *'"loggedIn": true'*|*'"loggedIn":true'*)   LOGGED_IN="true" ;;
+      *'"loggedIn": false'*|*'"loggedIn":false'*) LOGGED_IN="false" ;;
+    esac
+  fi
+fi
+
+if [[ "$LOGGED_IN" == "true" ]]; then
   CURRENT_STATE="ok"
-else
+elif [[ "$LOGGED_IN" == "false" ]]; then
   CURRENT_STATE="down"
+else
+  CURRENT_STATE="unreachable"
 fi
 
 PREV_STATE="unknown"
@@ -126,7 +150,9 @@ log "Claude login state: $CURRENT_STATE (previous: $PREV_STATE)"
 # information about auth, and committing it would erase the pending
 # down-transition we may still owe the channel.
 if [[ "$CURRENT_STATE" == "unreachable" ]]; then
-  log "Could not reach the container to ask auth status — not alerting, not committing state.${DOCKER_ERR:+ docker said: ${DOCKER_ERR}}"
+  log "No parseable auth status (no loggedIn field) — cannot tell whether Claude is logged in, so not alerting and not committing state."
+  log "  stdout: ${STATUS_JSON:-<empty>}"
+  log "  stderr: ${DOCKER_ERR:-<empty>}"
   exit 0
 fi
 
