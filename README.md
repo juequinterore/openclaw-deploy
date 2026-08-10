@@ -20,6 +20,8 @@ your own agent, skip to **Adding your agent**.
 
 ## How it works
 
+With 2+ agents enabled, a coordinator sits in front and routes by content:
+
 ```
                     ┌─────────────┐
  Discord / Slack   │             │
@@ -38,6 +40,23 @@ your own agent, skip to **Adding your agent**.
 Only `echo-bot` is wired in by default; `sallie`/`virginia` are commented-out
 worked examples in `agents.manifest.json5` showing what a real, richer
 specialist entry looks like — uncomment and pin a real ref to enable them.
+
+**With exactly one agent enabled, direct mode drops the coordinator entirely**
+(`coordinator.mode: "auto"`, the default — see `AGENTS-PLUGINS.md` §8.1):
+
+```
+                    ┌─────────────┐
+ Discord / Slack   │             │
+   ────────────────▶│  echo-bot   │  the one agent — talks to users directly,
+   (one channel,     │  (default:  │  no router hop, no relay tools
+    one bot)         │   true)     │
+                     └─────────────┘
+```
+
+No `sessions_spawn`/`message` relay tools, no `subagents` block, no A2A — the
+agent just answers. Set `coordinator: { mode: "always" }` in the manifest to
+keep the coordinator even with a single agent (e.g. while validating a new
+persona before it goes live standalone).
 
 - **One deployment = one gateway container**, running the OpenClaw Gateway
   image via Docker Compose, talking to the model through **Claude CLI OAuth**
@@ -112,7 +131,9 @@ Then browse **`http://127.0.0.1:18789/`** — auth token is
 `OPENCLAW_GATEWAY_TOKEN` from `.env`. This publishes to the **host loopback
 only** (not `0.0.0.0`); on a remote host, don't change that — instead tunnel
 in with `ssh -N -L 18789:127.0.0.1:18789 user@host` and browse the same
-`127.0.0.1:18789` URL locally.
+`127.0.0.1:18789` URL locally. If you set `OPENCLAW_GATEWAY_PORT` (e.g. because
+`18789` is already taken on the host), substitute that port in all three places
+above.
 
 Chatting with `main` here exercises real delegation (unlike the local `chat`
 command above) — this is the easiest way to see the coordinator route to

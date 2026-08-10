@@ -55,9 +55,21 @@ const DISPATCH_MODES = new Set(["spawn", "send"]);
 const KNOWN_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "adaptive"]);
 const MANIFEST_AGENT_FIELDS = new Set([...PACKAGE_FIELDS, ...MANIFEST_ONLY_FIELDS]);
 const MANIFEST_TOP_FIELDS = new Set(["coordinator", "agents"]);
-const COORDINATOR_FIELDS = new Set(["id", "name", "maxPingPongTurns", "defaultTimeoutMs"]);
-const TOOLS_REQUEST_FIELDS = new Set(["profile"]);
+const COORDINATOR_FIELDS = new Set(["id", "name", "maxPingPongTurns", "defaultTimeoutMs", "identity", "soul", "mode"]);
+// `alsoAllow` merges ON TOP of `profile`'s default tool set (per the gateway's
+// own config schema: "Extra tool allowlist entries merged on top of the
+// selected tool profile"). This is deliberately separate from a bare `allow`
+// (which the schema documents as "replaces profile-derived defaults wholesale"
+// — used for the coordinator's OWN absolute allowlist, §8/assemble()) because
+// a specialist entry's `tools.profile` request already came from its package;
+// `alsoAllow` lets the DEPLOYER grant one extra tool (e.g. `message`, for a
+// direct-mode agent that must attach its own files with no coordinator to do
+// it) without having to enumerate and keep in sync every tool the package's
+// chosen profile already grants.
+const TOOLS_REQUEST_FIELDS = new Set(["profile", "alsoAllow"]);
 const IDENTITY_FIELDS = new Set(["name", "theme", "emoji", "avatar"]);
+const COORDINATOR_SOUL_FIELDS = new Set(["role", "tone", "principles", "boundaries", "file"]);
+const COORDINATOR_MODES = new Set(["auto", "always", "never"]);
 const ENV_FIELDS = new Set(["required", "optional"]);
 // OS-level deps a package requests (AGENTS-DEPS-SPEC.md §6.1): apt package
 // names, and an optional explicit Playwright browser set (else auto-derived
@@ -71,7 +83,160 @@ const COORDINATOR_DEFAULTS = {
   name: "🧭 Front Desk",
   maxPingPongTurns: 0,
   defaultTimeoutMs: 180000,
+  mode: "auto",
 };
+
+// Owner-approved default router soul (PLAN §A.1b) — rendered whenever
+// `coordinator.soul` is omitted entirely, so every deployment gets a coherent
+// coordinator persona instead of the contradictory stock upstream scaffold.
+const DEFAULT_SOUL = {
+  role: "the front desk of a specialist team",
+  tone: ["terse", "factual", "no filler", "no hedging"],
+  principles: [
+    "You are a router. You relay; you never author.",
+    "Never predict, preview, or restate what a specialist will say.",
+    "Attribute every relayed answer to the specialist that produced it.",
+    "If no specialist matches, say so plainly and ask — never improvise.",
+  ],
+  boundaries: [
+    "Never invent, paraphrase from memory, or summarize away a specialist's answer.",
+    "Never answer a specialist's domain question yourself, even when you know the answer.",
+  ],
+};
+
+// A leading-emoji + label convention shared with specialist names (e.g.
+// "🧭 Front Desk"). Splits on the first run of whitespace after an initial
+// emoji-ish grapheme cluster; anything that doesn't match is left as a plain
+// name with no derived emoji. Deliberately simple (no full Unicode emoji
+// property matching available without a regex-engine upgrade) — good enough
+// for the manifest's own convention.
+const LEADING_EMOJI_RE = /^(\p{Emoji_Presentation}|\p{Extended_Pictographic})(️)?\s+(.+)$/u;
+
+function deriveIdentityFromName(name) {
+  if (typeof name !== "string") return undefined;
+  const m = LEADING_EMOJI_RE.exec(name.trim());
+  if (!m) return undefined;
+  const emoji = m[1] + (m[2] || "");
+  const label = m[3].trim();
+  if (!label) return undefined;
+  return { emoji, name: label };
+}
+
+// Validate `coordinator.identity` (§A.4). Reuses IDENTITY_FIELDS (shared with
+// specialist entries) via unknownFieldErrors.
+function normalizeCoordinatorIdentity(identity, errors, warnings, workspaceAssetNames) {
+  if (identity === undefined) return undefined;
+  if (!isPlainObject(identity)) {
+    errors.push("coordinator.identity: must be an object");
+    return undefined;
+  }
+  errors.push(...unknownFieldErrors(identity, IDENTITY_FIELDS, "coordinator.identity"));
+  const out = {};
+  for (const field of ["name", "theme", "emoji", "avatar"]) {
+    if (identity[field] === undefined) continue;
+    if (typeof identity[field] !== "string" || !identity[field].trim()) {
+      errors.push(`coordinator.identity.${field}: must be a non-empty string`);
+      continue;
+    }
+    out[field] = identity[field].trim();
+  }
+  if (out.avatar && !/^https?:\/\//.test(out.avatar) && !/^data:/.test(out.avatar)) {
+    if (Array.isArray(workspaceAssetNames) && !workspaceAssetNames.includes(out.avatar)) {
+      warnings.push(`coordinator.identity.avatar '${out.avatar}' is not http(s)/data: and was not found in the coordinator asset dir — it will not resolve at runtime (see coordinator/ in PLAN §A.4b)`);
+    }
+  }
+  return out;
+}
+
+// Validate `coordinator.soul` (§A.4). `file` wins over structured fields when
+// both are given (warns). Existence of `soul.file` is checked in the SHELL,
+// not here — the compiler is pure INPUT→output and does no I/O (this mirrors
+// how `hasAgentsMd` is passed in as a fact rather than stat'd here).
+function normalizeCoordinatorSoul(soul, errors, warnings) {
+  if (soul === undefined) return undefined;
+  if (!isPlainObject(soul)) {
+    errors.push("coordinator.soul: must be an object");
+    return undefined;
+  }
+  errors.push(...unknownFieldErrors(soul, COORDINATOR_SOUL_FIELDS, "coordinator.soul"));
+  const out = {};
+  if (soul.file !== undefined) {
+    if (typeof soul.file !== "string" || !soul.file.trim()) {
+      errors.push("coordinator.soul.file: must be a non-empty string");
+    } else {
+      out.file = soul.file.trim();
+    }
+  }
+  const hasStructured = soul.role !== undefined || soul.tone !== undefined
+    || soul.principles !== undefined || soul.boundaries !== undefined;
+  if (soul.role !== undefined) {
+    if (typeof soul.role !== "string" || !soul.role.trim()) {
+      errors.push("coordinator.soul.role: must be a non-empty string");
+    } else {
+      out.role = soul.role.trim();
+    }
+  }
+  for (const field of ["tone", "principles", "boundaries"]) {
+    if (soul[field] === undefined) continue;
+    if (!isStringArray(soul[field])) {
+      errors.push(`coordinator.soul.${field}: must be an array of (non-empty) strings`);
+    } else {
+      out[field] = soul[field];
+    }
+  }
+  if (out.file && hasStructured) {
+    warnings.push("coordinator.soul: both 'file' and structured fields (role/tone/principles/boundaries) were given — 'file' wins, structured fields are ignored");
+  }
+  return out;
+}
+
+// Render SOUL.md body (without the GENERATED banner — the caller/shell
+// prepends that, since the banner text differs when `soul.file` names an
+// external source). `soul` is the normalized coordinator.soul (or undefined,
+// in which case DEFAULT_SOUL is used).
+function renderSoulMd(soul) {
+  const s = soul && (soul.role || soul.tone || soul.principles || soul.boundaries)
+    ? soul
+    : DEFAULT_SOUL;
+  const role = s.role || DEFAULT_SOUL.role;
+  const tone = s.tone && s.tone.length ? s.tone : DEFAULT_SOUL.tone;
+  const principles = s.principles && s.principles.length ? s.principles : DEFAULT_SOUL.principles;
+  const boundaries = s.boundaries && s.boundaries.length ? s.boundaries : DEFAULT_SOUL.boundaries;
+
+  const lines = [];
+  lines.push("# SOUL.md — who you are");
+  lines.push("");
+  lines.push(`You are ${role}.`);
+  lines.push("");
+  lines.push("## Voice");
+  lines.push("");
+  lines.push(`${tone.map((t, i) => (i === 0 ? t[0].toUpperCase() + t.slice(1) : t)).join(", ")}.`);
+  lines.push("");
+  lines.push("## Principles");
+  lines.push("");
+  for (const p of principles) lines.push(`- ${p}`);
+  lines.push("");
+  lines.push("## Boundaries");
+  lines.push("");
+  for (const b of boundaries) lines.push(`- ${b}`);
+  return lines.join("\n");
+}
+
+// Render IDENTITY.md body in upstream's `- Label: value` format. Unset fields
+// are OMITTED (never emit placeholder text — upstream ignores it, §A.2).
+function renderIdentityMd(identity) {
+  const lines = ["# IDENTITY.md — who am I?", ""];
+  const labels = [["name", "Name"], ["emoji", "Emoji"], ["avatar", "Avatar"], ["theme", "Theme"]];
+  let any = false;
+  for (const [key, label] of labels) {
+    if (identity && identity[key]) {
+      lines.push(`- ${label}: ${identity[key]}`);
+      any = true;
+    }
+  }
+  if (!any) lines.pop(); // drop the trailing blank line if nothing was emitted
+  return lines.join("\n");
+}
 
 function fail(errors, warnings) {
   return { ok: false, errors, warnings: warnings || [] };
@@ -220,6 +385,32 @@ function parseManifest(manifestText) {
   if (coordinator.id !== undefined && (typeof coordinator.id !== "string" || !ID_RE.test(coordinator.id))) {
     errors.push(`coordinator.id '${coordinator.id}' must match ${ID_RE}`);
   }
+
+  // identity/soul/mode: normalize now that `coordinator` holds the raw
+  // (unvalidated) fields merged over defaults above. `explicitIdentity`/
+  // `explicitSoul` track whether the MANIFEST actually configured these
+  // (vs. `identity` ending up populated only via the always-on
+  // derive-from-name fallback) — the direct-mode "ignored" warning (§A.5)
+  // should fire only for a deployer's real config, not for every
+  // single-agent deployment via the harmless derived default.
+  const rawIdentity = coordinator.identity;
+  const rawSoul = coordinator.soul;
+  const explicitIdentity = rawIdentity !== undefined;
+  const explicitSoul = rawSoul !== undefined;
+  coordinator.identity = normalizeCoordinatorIdentity(rawIdentity, errors, warnings, undefined);
+  if (coordinator.identity === undefined) {
+    coordinator.identity = deriveIdentityFromName(coordinator.name);
+  }
+  coordinator.soul = normalizeCoordinatorSoul(rawSoul, errors, warnings);
+  coordinator._explicitIdentity = explicitIdentity;
+  coordinator._explicitSoul = explicitSoul;
+
+  if (coordinator.mode === undefined) {
+    coordinator.mode = COORDINATOR_DEFAULTS.mode;
+  } else if (typeof coordinator.mode !== "string" || !COORDINATOR_MODES.has(coordinator.mode)) {
+    errors.push(`coordinator.mode '${coordinator.mode}' must be one of ${[...COORDINATOR_MODES].join("/")}`);
+  }
+
   if (!Array.isArray(raw.agents)) {
     errors.push("agents.manifest.json5: 'agents' must be an array");
     return errors.length ? fail(errors, warnings) : ok({ coordinator, agents: [] }, warnings);
@@ -268,7 +459,12 @@ function parseManifest(manifestText) {
 
     if (entry.tools !== undefined) {
       if (!isPlainObject(entry.tools)) errors.push(`${label}: 'tools' must be an object`);
-      else errors.push(...unknownFieldErrors(entry.tools, TOOLS_REQUEST_FIELDS, `${label}.tools`));
+      else {
+        errors.push(...unknownFieldErrors(entry.tools, TOOLS_REQUEST_FIELDS, `${label}.tools`));
+        if (entry.tools.alsoAllow !== undefined && !isStringArray(entry.tools.alsoAllow)) {
+          errors.push(`${label}: 'tools.alsoAllow' must be an array of (non-empty) strings`);
+        }
+      }
     }
     if (entry.identity !== undefined) {
       if (!isPlainObject(entry.identity)) errors.push(`${label}: 'identity' must be an object`);
@@ -455,7 +651,12 @@ function lintPostfetch(input) {
 
     if (effective.tools !== undefined) {
       if (!isPlainObject(effective.tools)) errors.push(`${label}: effective 'tools' must be an object`);
-      else errors.push(...unknownFieldErrors(effective.tools, TOOLS_REQUEST_FIELDS, `${label} effective tools`));
+      else {
+        errors.push(...unknownFieldErrors(effective.tools, TOOLS_REQUEST_FIELDS, `${label} effective tools`));
+        if (effective.tools.alsoAllow !== undefined && !isStringArray(effective.tools.alsoAllow)) {
+          errors.push(`${label}: effective 'tools.alsoAllow' must be an array of (non-empty) strings`);
+        }
+      }
     }
     if (effective.identity !== undefined && !isPlainObject(effective.identity)) {
       errors.push(`${label}: effective 'identity' must be an object`);
@@ -478,6 +679,9 @@ function lintPostfetch(input) {
 
     const tools = {};
     if (effective.tools && effective.tools.profile) tools.profile = effective.tools.profile;
+    if (effective.tools && Array.isArray(effective.tools.alsoAllow) && effective.tools.alsoAllow.length) {
+      tools.alsoAllow = effective.tools.alsoAllow;
+    }
     if (denyTools.length) tools.deny = denyTools;
 
     const timeoutMs = ov.timeoutMs !== undefined ? ov.timeoutMs : coordinator.defaultTimeoutMs;
@@ -525,8 +729,47 @@ function lintPostfetch(input) {
     });
   }
 
+  // Direct mode (§B.1): "auto" (default) picks direct mode iff exactly one
+  // agent is enabled; "always" keeps the coordinator regardless; "never"
+  // forces direct mode and is an error with >1 enabled agent (nothing could
+  // route). Zero enabled agents always keeps the coordinator (existing
+  // sync-agents.sh:501 warning covers that case elsewhere).
+  const mode = coordinator.mode || "auto";
+  let directMode = false;
+  if (mode === "always") {
+    directMode = false;
+  } else if (mode === "never") {
+    directMode = true;
+    if (effectiveAgents.length > 1) {
+      errors.push(`coordinator.mode is 'never' (direct mode forced) but ${effectiveAgents.length} agents are enabled — direct mode requires exactly one agent to route to`);
+    }
+  } else {
+    directMode = effectiveAgents.length === 1;
+  }
+
+  if (directMode) {
+    // Only warn when the MANIFEST actually configured identity/soul — the
+    // always-on derive-from-name fallback (§A.1) would otherwise fire this
+    // warning on every single-agent deployment, even ones that never touched
+    // `coordinator` at all.
+    if (coordinator._explicitIdentity || coordinator._explicitSoul) {
+      warnings.push("direct mode is active (no coordinator) — coordinator.identity/coordinator.soul are configured but ignored; they only apply when the coordinator is present");
+    }
+    for (const a of effectiveAgents) {
+      if (a.taskHint) {
+        warnings.push(`direct mode is active — '${a.id}'.taskHint is no longer injected (there is no router to append it). Dropped taskHint text (confirm the same rule lives in '${a.id}'s own workspace/AGENTS.md):\n    ${a.taskHint}`);
+      }
+      if (a.dispatch === "send") {
+        warnings.push(`direct mode is active — '${a.id}'.dispatch is dispatch/routing metadata interpreted by the router and is inert with no coordinator`);
+      }
+      if (a.thinking !== undefined) {
+        warnings.push(`direct mode is active — '${a.id}'.thinking is dispatch metadata interpreted by the router and is inert with no coordinator`);
+      }
+    }
+  }
+
   if (errors.length) return fail(errors, warnings);
-  return ok({ coordinator, effectiveAgents }, warnings);
+  return ok({ coordinator, effectiveAgents, directMode }, warnings);
 }
 
 function assemble(input) {
@@ -542,41 +785,11 @@ function assemble(input) {
     ...effectiveAgents.map((a) => Math.ceil(a.timeoutMs / 1000))
   );
 
-  const coordinatorEntry = {
-    id: coordinator.id,
-    default: true,
-    // A native subagent run records the requester's channel/account/target and
-    // emits a completion event back to that requester (the spawn registration
-    // does this — no extra subscription step needed). `message` delivers
-    // results/acks to the current source conversation without hardcoding
-    // Discord/Slack/etc.
-    //
-    // sessions_yield is deliberately ABSENT: completions arrive without it
-    // (verified repeatedly), and when the model could call it, it treated
-    // yield as "wait silently" and ended dispatch turns with NO_REPLY —
-    // suppressing the user-facing acknowledgement (observed live on
-    // sonnet-5, 2026-07-17).
-    //
-    // sessions_send appears ONLY when a send-mode specialist exists: it is
-    // the synchronous request/reply primitive for quick stateful responders
-    // (dispatch: "send"), and granting it unconditionally invites the model
-    // to misuse it for long jobs (the original false-timeout failure).
-    tools: {
-      profile: "full",
-      allow: [
-        "sessions_list",
-        "sessions_history",
-        "sessions_spawn",
-        ...(effectiveAgents.some((a) => a.dispatch === "send") ? ["sessions_send"] : []),
-        "message",
-      ],
-    },
-    subagents: {
-      delegationMode: "prefer",
-      allowAgents: effectiveAgents.map((a) => a.id),
-    },
-    workspace: "/home/node/.openclaw/workspace",
-  };
+  // Direct mode (§B.1): "auto" (default) picks direct mode iff exactly one
+  // agent is enabled; "always" keeps the coordinator; "never" forces direct
+  // mode (lintPostfetch already errored if that's impossible with >1 agent).
+  const mode = coordinator.mode || "auto";
+  const directMode = mode === "never" || (mode === "auto" && effectiveAgents.length === 1);
 
   const specialistEntries = effectiveAgents.map((a) => {
     const entry = {
@@ -592,8 +805,61 @@ function assemble(input) {
     return entry;
   });
 
-  const newAgentsList = [coordinatorEntry, ...specialistEntries];
-  const newSpecialistIds = specialistEntries.map((e) => e.id);
+  let newAgentsList;
+  let newSpecialistIds;
+  let coordinatorTools;
+
+  if (directMode) {
+    // §B.3: the single agent becomes agents.list[0] with default:true; no
+    // coordinator entry at all. It keeps its own package-declared `tools` —
+    // no relay toolset is granted (nothing to delegate to with no router).
+    const only = { ...specialistEntries[0], default: true };
+    newAgentsList = [only];
+    newSpecialistIds = [only.id];
+    coordinatorTools = null;
+  } else {
+    const coordinatorEntry = {
+      id: coordinator.id,
+      default: true,
+      // A native subagent run records the requester's channel/account/target and
+      // emits a completion event back to that requester (the spawn registration
+      // does this — no extra subscription step needed). `message` delivers
+      // results/acks to the current source conversation without hardcoding
+      // Discord/Slack/etc.
+      //
+      // sessions_yield is deliberately ABSENT: completions arrive without it
+      // (verified repeatedly), and when the model could call it, it treated
+      // yield as "wait silently" and ended dispatch turns with NO_REPLY —
+      // suppressing the user-facing acknowledgement (observed live on
+      // sonnet-5, 2026-07-17).
+      //
+      // sessions_send appears ONLY when a send-mode specialist exists: it is
+      // the synchronous request/reply primitive for quick stateful responders
+      // (dispatch: "send"), and granting it unconditionally invites the model
+      // to misuse it for long jobs (the original false-timeout failure).
+      tools: {
+        profile: "full",
+        allow: [
+          "sessions_list",
+          "sessions_history",
+          "sessions_spawn",
+          ...(effectiveAgents.some((a) => a.dispatch === "send") ? ["sessions_send"] : []),
+          "message",
+        ],
+      },
+      subagents: {
+        delegationMode: "prefer",
+        allowAgents: effectiveAgents.map((a) => a.id),
+      },
+      workspace: "/home/node/.openclaw/workspace",
+    };
+    if (coordinator.name) coordinatorEntry.name = coordinator.name;
+    if (coordinator.identity) coordinatorEntry.identity = coordinator.identity;
+
+    newAgentsList = [coordinatorEntry, ...specialistEntries];
+    newSpecialistIds = specialistEntries.map((e) => e.id);
+    coordinatorTools = coordinatorEntry.tools;
+  }
 
   const patch = {
     agents: {
@@ -617,8 +883,11 @@ function assemble(input) {
       // also be in `allow`, not just the callee — a coordinator-only-missing
       // allow entry fails `sessions_send` with a `forbidden` session status.
       // Include the coordinator alongside every specialist rather than
-      // relying on the schema description alone.
-      agentToAgent: { enabled: true, allow: [coordinator.id, ...newSpecialistIds] },
+      // relying on the schema description alone. In direct mode there is no
+      // coordinator and no A2A traffic (one agent, nothing to delegate to).
+      agentToAgent: directMode
+        ? { enabled: false, allow: newSpecialistIds }
+        : { enabled: true, allow: [coordinator.id, ...newSpecialistIds] },
     },
     session: { agentToAgent: { maxPingPongTurns: coordinator.maxPingPongTurns } },
   };
@@ -632,7 +901,10 @@ function assemble(input) {
   // id. That last clause is what lets "delete an entry from the manifest,
   // re-sync" drop it cleanly without --prune (AGENTS-PLUGINS.md §5.1 promises
   // this is idempotent/residue-free) — a workspace at the sync-owned path is
-  // strong evidence a *previous* sync put it there, not a human.
+  // strong evidence a *previous* sync put it there, not a human. In direct
+  // mode a leftover coordinator.id entry from a PREVIOUS coordinator-mode sync
+  // is sync-owned residue (§5.1), not foreign — same idempotency rule, just
+  // for the coordinator's own id instead of a specialist's.
   const foreignIds = [];
   for (const e of current) {
     if (!e || typeof e.id !== "string") continue;
@@ -658,14 +930,25 @@ function assemble(input) {
     timeoutMs: a.timeoutMs,
   }));
 
+  // Rendered persona files (§A.2) — text only; the shell writes them to disk
+  // and skips this entirely in direct mode (no coordinator workspace).
+  const soulMd = renderSoulMd(coordinator.soul);
+  const identityForFile = coordinator.identity || {};
+  const identityMd = renderIdentityMd(identityForFile);
+
   return ok({
     patch,
     foreignIds,
     summary,
     coordinatorRoutingRows,
     coordinatorName: coordinator.name,
+    coordinatorTools,
     maxPingPongTurns: coordinator.maxPingPongTurns,
     subagentRunTimeoutSeconds,
+    directMode,
+    soulMd,
+    identityMd,
+    soulFile: (coordinator.soul && coordinator.soul.file) || null,
   }, warnings);
 }
 

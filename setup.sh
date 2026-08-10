@@ -213,14 +213,26 @@ docker compose restart openclaw-gateway
 sleep 5
 
 # --- 8. Verify end to end --------------------------------------------------
+# Resolve the actual default/first agent id rather than hardcoding "main": a
+# re-run of this script against an already-synced deployment can find "main"
+# genuinely absent from agents.list — direct mode (AGENTS-PLUGINS.md §8.1)
+# drops the coordinator entirely when exactly one specialist is enabled, so a
+# single-agent deployment's agents.list[0] is that specialist, not "main".
+# Falls back to "main" only when agents.list is still empty (the fresh-onboard
+# case, before any --sync-agents has ever run).
 log "Running end-to-end verification"
+VERIFY_AGENT_ID=$(docker compose run --rm openclaw-cli config get 'agents.list[0].id' 2>/dev/null \
+  | tr -d '"[:space:]') || true
+if [[ -z "$VERIFY_AGENT_ID" || "$VERIFY_AGENT_ID" == "null" ]]; then
+  VERIFY_AGENT_ID="main"
+fi
 RESULT=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
-  --agent main --message "Reply with exactly: SETUP_SCRIPT_OK" --json --timeout 60) || true
+  --agent "$VERIFY_AGENT_ID" --message "Reply with exactly: SETUP_SCRIPT_OK" --json --timeout 60) || true
 
 if [[ "$RESULT" == *'"winnerProvider": "claude-cli"'* && "$RESULT" == *'SETUP_SCRIPT_OK'* ]]; then
-  log "SUCCESS — agent responded correctly via claude-cli."
+  log "SUCCESS — agent '$VERIFY_AGENT_ID' responded correctly via claude-cli."
 else
-  fail "Verification failed. Full output:
+  fail "Verification failed (agent '$VERIFY_AGENT_ID'). Full output:
 $RESULT"
 fi
 
@@ -282,7 +294,71 @@ else
   log "No SLACK_BOT_TOKEN/SLACK_APP_TOKEN in .env, skipping Slack setup (see 'Wire up Slack' in DEPLOYMENT.md)"
 fi
 
-# --- 10. Optional: sync pluggable agents behind the coordinator -----------
+# --- 10. Claude login monitoring (on by default, no separate step) --------
+# Installs a host crontab entry running scripts/check-claude-login.sh every 5
+# minutes so a dead Claude CLI login gets caught without anyone remembering
+# to wire this up separately.
+#
+# Keyed by SCRIPT_DIR so multiple deployments on the same host each get their
+# own line; idempotent via grep -F before appending (re-running setup.sh
+# never duplicates the entry).
+#
+# The log dir is created BEFORE the cron line is installed: cron's shell needs
+# it to exist to open the >> redirect, and the check script only mkdir -p's it
+# at the very end of a successful run. Without this a first-run failure is
+# invisible everywhere except syslog.
+mkdir -p "$SCRIPT_DIR/.openclaw-data"
+CRON_CMD="cd '$SCRIPT_DIR' && ./scripts/check-claude-login.sh >> '$SCRIPT_DIR/.openclaw-data/claude-login-check.log' 2>&1"
+CRON_LINE="*/5 * * * * $CRON_CMD"
+if command -v crontab >/dev/null 2>&1; then
+  if crontab -l 2>/dev/null | grep -qF "$CRON_CMD"; then
+    log "Claude login monitor already in crontab, skipping"
+  else
+    log "Installing Claude login monitor in crontab (every 5 min, see scripts/check-claude-login.sh)"
+    { crontab -l 2>/dev/null || true; echo "$CRON_LINE"; } | crontab -
+  fi
+
+  # Daily liveness heartbeat. Separate cron line from the 5-minute check so its
+  # cadence is independent: the check must be frequent and silent-when-healthy,
+  # the heartbeat must be rare and always-speaks. Without it, a monitor that
+  # stopped running entirely looks exactly like a healthy one.
+  HB_CMD="cd '$SCRIPT_DIR' && ./scripts/claude-login-heartbeat.sh >> '$SCRIPT_DIR/.openclaw-data/claude-login-check.log' 2>&1"
+  HB_LINE="0 14 * * * $HB_CMD"
+  if crontab -l 2>/dev/null | grep -qF "$HB_CMD"; then
+    log "Claude login heartbeat already in crontab, skipping"
+  else
+    log "Installing daily Claude login heartbeat in crontab (14:00 host time)"
+    { crontab -l 2>/dev/null || true; echo "$HB_LINE"; } | crontab -
+  fi
+
+  # Prove the alert path works NOW rather than discovering months later that
+  # every tick has been dying into a log nobody reads. A monitor that cannot
+  # reach its channel is worse than no monitor: it looks installed and its
+  # silence is indistinguishable from "all healthy". Non-fatal by design —
+  # Slack config may legitimately come after setup.sh — but loud.
+  #
+  # Inspect the FILE, not this shell's environment: setup.sh never sources
+  # .env (only the containers do, via env_file), so ${SLACK_ALERT_CHANNEL_ID}
+  # is always empty here and would report a set variable as missing. Same
+  # grep-the-file pattern as the required-vars check and the Slack step above.
+  if ! grep -qE '^SLACK_ALERT_CHANNEL_ID=.+' .env; then
+    log "WARNING: SLACK_ALERT_CHANNEL_ID is not set in .env — the login monitor is installed but CANNOT ALERT."
+    log "         Set it (channel ID like C0123ABCD, and invite the bot), then verify with:"
+    log "         ./scripts/check-claude-login.sh --test"
+  else
+    log "Verifying the Claude login monitor can actually post to Slack"
+    if "$SCRIPT_DIR/scripts/check-claude-login.sh" --test; then
+      log "Claude login monitor verified end-to-end."
+    else
+      log "WARNING: the login monitor could not post to Slack (error above). It is installed but WILL NOT ALERT until that is fixed."
+      log "         Re-verify with: ./scripts/check-claude-login.sh --test"
+    fi
+  fi
+else
+  log "WARNING: crontab not found — skipping automatic Claude login monitor install. Wire scripts/check-claude-login.sh into your own scheduler."
+fi
+
+# --- 11. Optional: sync pluggable agents behind the coordinator -----------
 if [[ "$SYNC_AGENTS" -eq 1 ]]; then
   log "Syncing agents (agents.manifest.json5)"
   if [[ "${#PRUNE_ARGS[@]}" -gt 0 ]]; then

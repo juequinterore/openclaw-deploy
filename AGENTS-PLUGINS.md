@@ -230,6 +230,9 @@ will be flagged (and, with `--prune`, removed) — see §5.1.
     name: "🧭 Front Desk",
     maxPingPongTurns: 0,          // 0 = single exchange; 1–2 to allow clarify round-trips
     defaultTimeoutMs: 180000,     // per-specialist relay wait unless overridden
+    mode: "auto",                 // "auto" | "always" | "never" — see §8.1
+    identity: { name: "Front Desk", emoji: "🧭" },  // -> @mentions + ack reaction (§8)
+    // soul: { role: "…", tone: […], principles: […], boundaries: […] },  // omit for the built-in default (§8)
   },
 
   agents: [
@@ -388,12 +391,14 @@ sync, with values derived only from the manifest**:
 | Key | Written as |
 |---|---|
 | `agents.list` | whole array, rebuilt (`--replace-path agents.list` — §5 step 4) |
+| `agents.list[0].name` / `.identity` | coordinator entry only, from `coordinator.name`/`.identity` (§8) — **absent entirely in direct mode**, since there is no coordinator entry (§8.1) |
 | `tools.sessions.visibility` | `"all"` |
-| `tools.agentToAgent` | whole object; `allow` rebuilt from enabled ids |
+| `tools.agentToAgent` | whole object; `allow` rebuilt from enabled ids — `enabled: false` in direct mode (§8.1) |
 | `session.agentToAgent.maxPingPongTurns` | from `coordinator` |
 | `agents.defaults.skipBootstrap` | `true` |
 | `agents.defaults.subagents.runTimeoutSeconds` | largest enabled specialist `timeoutMs`, rounded up |
 | `agents.defaults.cliBackends.claude-cli.reliability.watchdog.resume.noOutputTimeoutMs` | `180000` |
+| `$WORKSPACE_DIR/SOUL.md`, `/IDENTITY.md` | coordinator's default workspace, from `coordinator.soul`/`.identity` (§8) — skipped entirely in direct mode, same as `AGENTS.md` (§8.1) |
 
 Because nothing is written conditionally and no key outside this set is ever
 touched (in particular, **never** the global `skills.entries.*` — see §7), a
@@ -402,6 +407,14 @@ disabling an agent, or deleting an entry leaves **no residue** in
 `openclaw.json` after the next sync. Everything else in `openclaw.json`
 (channels, models, backends, bindings, …) is out of the sync's scope and
 untouched.
+
+**Direct mode and idempotency (§8.1):** when `coordinator.mode` (or the enabled
+agent count) puts the deployment in direct mode, no `coordinator.id` entry is
+written to `agents.list` at all — the single enabled agent becomes
+`agents.list[0]` with `default: true` instead. A `coordinator.id` entry left
+over from a **previous** coordinator-mode sync is sync-owned residue, not a
+foreign agent: the sync drops it cleanly on the next run, the same idempotency
+promise as any other removed specialist.
 
 **Foreign agents:** before patching, the sync diffs the current `agents.list`
 against what it is about to write and prints an add / remove / keep summary. If
@@ -672,13 +685,49 @@ request, plus one auto-derived case:
   agents pinning *different* Playwright versions can truly coexist under one
   browsers path, or whether a box needs a one-Playwright-version limit.
 
-## 8. The generated coordinator persona (`main`'s `AGENTS.md`)
+## 8. The generated coordinator persona (`main`'s `AGENTS.md`, `SOUL.md`, `IDENTITY.md`)
 
 The coordinator's `AGENTS.md` (at the default workspace, §5 step 1) is
 **entirely sync-owned**: regenerated from the manifest on every sync,
 hand-edits overwritten. Deploy-specific routing lives in the manifest
 (`role` / `routeHint` / `timeoutMs`), not in hand-edits. The generated file
 starts with a marker saying exactly that.
+
+Two more files in the same workspace are sync-owned the same way:
+
+- **`SOUL.md`** — the coordinator's persona prompt, injected every session
+  with the same weight as `AGENTS.md` (`docs.openclaw.ai/concepts/soul`).
+  Rendered from `coordinator.soul`'s structured fields (`role`, `tone`,
+  `principles`, `boundaries`), or copied verbatim from `coordinator.soul.file`
+  (a repo-relative prose file — wins over the structured fields if both are
+  given, with a warning) when set, or a **built-in default router soul** when
+  `coordinator.soul` is omitted entirely — deliberately narrow, and written to
+  *reinforce* the generated `AGENTS.md`'s "you are a router, never a
+  specialist" stance rather than contradict it, unlike the stock upstream
+  scaffold ("You're not a chatbot... Have opinions").
+- **`IDENTITY.md`** — rendered in upstream's `- Label: value` format (`- Name:
+  …`, `- Emoji: …`, `- Avatar: …`, `- Theme: …`) from `coordinator.identity`,
+  omitting any unset field (upstream ignores placeholder text, so none is ever
+  emitted). Kept consistent with what the sync writes into config (§8 below),
+  so `openclaw agents set-identity --from-identity` remains usable as a manual
+  escape hatch even though the sync doesn't depend on it.
+
+Both carry the same `<!-- GENERATED … do not hand-edit -->` banner as
+`AGENTS.md`. If an existing `SOUL.md` lacks that banner (evidence of manual
+customization to the stock scaffold), the sync backs it up to
+`SOUL.md.pre-sync.bak` on its first overwrite rather than silently discarding
+it. `coordinator.identity.avatar`, when a local (non-`http(s)`/`data:`) path
+under the tracked `coordinator/` seed dir, is copied into the workspace so
+upstream's workspace-relative avatar resolution finds it — see
+`coordinator/README.md`.
+
+`coordinator.name` also flows onto the coordinator's `agents.list` entry
+(`name`), and `coordinator.identity` onto its `identity` — this is the fix for
+mentions/ack-reactions (`identity.name` → `mentionPatterns`, `identity.emoji` →
+`ackReaction`, per `docs.openclaw.ai/gateway/config-agents`): previously
+`coordinator.name` was consumed only for the `AGENTS.md` H1, and
+`coordinator.identity` didn't exist as a manifest field at all, leaving `main`
+nameless and un-mentionable in config.
 
 The routing table rows come from the manifest (`routeHint` overrides the
 package's `role`; `timeoutMs` falls back to `coordinator.defaultTimeoutMs`; the
@@ -748,6 +797,71 @@ work yourself, even when you know the answer.
 - Announce/system notices that need no action: reply `ANNOUNCE_SKIP`.
 ```
 
+### 8.1 Direct mode (no coordinator)
+
+`coordinator.mode` controls whether the coordinator exists at all:
+
+| `mode` | Behavior |
+|---|---|
+| `"auto"` (default) | Exactly one enabled agent → **direct mode** (no coordinator); 2+ enabled agents → coordinator present. |
+| `"always"` | Coordinator present regardless of agent count, even with exactly one — useful while validating a new persona/soul before letting an agent go direct. |
+| `"never"` | Force direct mode; **static-lint error** if more than one agent is enabled (nothing could route). |
+
+Zero enabled agents always keeps the coordinator (the existing warning that
+only the coordinator will be configured, §11 step 2).
+
+**Mechanism — `default: true`, not `bindings`.** In direct mode the single
+enabled agent becomes `agents.list[0]` with `default: true`; no `coordinator.id`
+entry is emitted at all. This is deliberately **not** top-level `bindings`:
+`default: true` is surface-agnostic (works identically on Slack/Discord/…),
+where `bindings`' useful tiers (`peer`/`guildId`/`teamId`) have thinner Slack
+support. `bindings` remains the right tool for a *different* problem — routing
+distinct channels/workspaces to distinct agents by identity rather than by
+content — see DEPLOYMENT.md's "Prefer to route by identity instead of
+content?".
+
+**What's dropped from the entry, and why:**
+
+- **No relay toolset.** `sessions_spawn`/`sessions_send`/`sessions_list`/
+  `sessions_history`/`message` and the `subagents` block are absent — the agent
+  talks to the user directly and has nothing to delegate to. It keeps its own
+  package-declared `tools` (e.g. a `{profile: "coding"}` request) unchanged.
+- **`tools.agentToAgent.enabled: false`.** One agent, no coordinator, no A2A
+  traffic — the "caller must be in `allow`" quirk (§2) is moot.
+- **Coordinator persona generation is skipped entirely** (§6 of the sync) — no
+  coordinator workspace, no `AGENTS.md`/`SOUL.md`/`IDENTITY.md`.
+  `coordinator.identity`/`coordinator.soul`, if set, are inert; `lintStatic`
+  warns (not fails) naming direct mode, since silently dropping a configured
+  persona is exactly the kind of thing that costs an hour of debugging.
+- **Per-specialist dispatch metadata is inert.** `taskHint`, `dispatch`, and
+  `thinking` are *dispatch* metadata interpreted by the router — with no
+  router, they're never read. The sync warns, naming the agent, and for
+  `taskHint` **prints the dropped text verbatim** so the deployer can diff it
+  against the rule as it should now live in that agent's own
+  `workspace/AGENTS.md` (the sync does not own specialist workspaces, so it
+  cannot inject a replacement there — a `directTaskHint` is a deliberate
+  non-goal, as it would cross that ownership boundary).
+- **Idempotent cleanup.** A leftover `coordinator.id` entry from a *previous*
+  coordinator-mode sync is sync-owned residue, not a hand-added foreign agent
+  (§5.1) — it is dropped cleanly on the next sync, same promise as any removed
+  specialist.
+
+**Verification branches too** (§11 step 8): the two coordinator-relay checks
+(synchronous send-relay, spawn-completion) test plumbing that doesn't exist in
+direct mode and would fail a *correct* deployment, so they're skipped. In their
+place, the sync asserts the direct-mode shape holds: the single agent is
+`default: true` and no `coordinator.id` entry remains in `agents.list`. The
+per-agent headless smoke check still runs — it's mode-independent.
+
+**Safety note for a write-capable agent going direct:** if the sole enabled
+agent declares a manifest `taskHint` (typically a write-safety gate, e.g.
+"never apply a payment without explicit approval"), confirm the *same* rule is
+independently enforced in that agent's own `workspace/AGENTS.md` before
+flipping to direct mode — that file is the durable defense once the manifest
+hint stops being injected. A one-time live check (send the agent an
+unauthorized write request in a direct session and confirm it refuses) is the
+only way to prove the gate holds without the router in the loop.
+
 ## 9. Memory policy: seed-only
 
 - `MEMORY.md` shipped in the package is a **seed**: copied into the workspace
@@ -807,13 +921,17 @@ of the current scaffold). Pseudobehavior:
      snapshot openclaw.json → openclaw.json.presync;
      config patch --stdin --replace-path agents.list --dry-run  (validate)
      → same patch for real → config validate
-  6. regenerate main/AGENTS.md from the §8 template (sync-owned, overwritten)
+  6. regenerate main/AGENTS.md, SOUL.md, IDENTITY.md from the §8 template
+     (sync-owned, overwritten) — SKIPPED ENTIRELY in direct mode (§8.1)
   7. docker compose restart openclaw-gateway   (interrupts live sessions — §5 step 5)
   8. verify: for each agent, headless `agent --agent <id>` smoke check;
-     then a coordinator spawn-completion check that proves a source=subagent
-     completion event reached main and main produced the child token
-     (plus, when a dispatch:"send" specialist exists, a synchronous send-relay
-     check through the first such specialist)
+     COORDINATOR MODE: then a coordinator spawn-completion check that proves a
+     source=subagent completion event reached main and main produced the child
+     token (plus, when a dispatch:"send" specialist exists, a synchronous
+     send-relay check through the first such specialist);
+     DIRECT MODE (§8.1): both relay checks are skipped (no coordinator to
+     relay through) — instead assert the single agent is default:true and no
+     coordinator.id entry remains in agents.list
   9. on ANY failure in 5–8: restore openclaw.json.presync → openclaw.json,
      restart the gateway, exit non-zero naming the failed step (§5 step 6)
 ```
@@ -883,8 +1001,20 @@ Notes:
   sync from manifest-derived values only — no conditional writes, no residue.
 - **Subtraction is per-agent only** (§7): skip-copy of disabled skill dirs +
   allowlist filtering + `tools.deny` — never the global `skills.entries.*`.
-- **Coordinator**: keeps the deployment's default workspace; its `AGENTS.md` is
-  fully sync-owned and regenerated from the §8 template every sync.
+- **Coordinator**: keeps the deployment's default workspace; its `AGENTS.md`,
+  `SOUL.md`, and `IDENTITY.md` are fully sync-owned and regenerated from the §8
+  template every sync. `coordinator.identity`/`coordinator.soul` are
+  manifest-declared (§8); omitting either derives a sensible default
+  (identity from a leading emoji in `coordinator.name`; soul from a built-in
+  default router template) rather than shipping the contradictory stock
+  upstream scaffold.
+- **Direct mode** (§8.1): `coordinator.mode` (`auto`/`always`/`never`) decides
+  whether a single-agent deployment keeps the coordinator or lets that agent
+  talk to users directly (`default: true`, no coordinator entry). Default
+  `auto` — exactly one enabled agent goes direct; this is a live routing
+  change, not just a cosmetic default, so a deployment relying on the
+  coordinator's guardrails with only one agent enabled should pin `mode:
+  "always"` explicitly.
 - **`echo-bot` → `examples/agents/echo-bot/`** — the reference package; the
   default manifest points at it via a local `source`; `--agents` becomes a
   deprecated alias for `--sync-agents` (§11).
@@ -988,6 +1118,23 @@ basename only as fallback (image source — §7).
       validation, and effective-agent output, with unit tests
       (`scripts/lib/manifest-compiler.test.js`, run via
       `scripts/test-compiler.sh`).
+- [x] `coordinator.identity`/`coordinator.soul` added to `COORDINATOR_FIELDS`,
+      validated (`IDENTITY_FIELDS` reuse + new `COORDINATOR_SOUL_FIELDS`),
+      flowed onto the coordinator's `agents.list` entry, and rendered into
+      sync-owned `SOUL.md`/`IDENTITY.md` with a built-in default soul when
+      omitted (§8), with unit tests (T.1 #1-11).
+- [x] `coordinator.mode` (`auto`/`always`/`never`) added, validated, and
+      wired into `assemble()`'s direct-mode branch (no coordinator entry,
+      `default: true` on the sole agent, relay toolset/A2A dropped, §8.1),
+      with unit tests (T.1 #12-23) and a `sync-agents.sh` §8 verification
+      branch (skip relay checks, assert the direct-mode shape).
+- [x] `coordinator/` tracked seed dir for `soul.file` prose and
+      `identity.avatar` assets, since `.openclaw-data/`/`.agents-src/` are
+      both gitignored and there was previously nowhere for these to live
+      (§8, `coordinator/README.md`).
+- [x] `scripts/verify-linux.sh` extended to cover the coordinator's
+      SOUL.md/IDENTITY.md ending up `1000:1000` after the same end-of-§6
+      chown as the per-agent tree.
 
 **Future (explicitly out of scope now):**
 - Git-backed memory (commit/push accumulated memory).

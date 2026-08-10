@@ -260,9 +260,13 @@ advanced" block, stay commented and are only needed for optional cases (see
 that section in `.env.example`): `COMPOSE_PROJECT_NAME` (defaults to the
 deploy directory name; namespaces containers and the `<project>_home`
 volume) and `OPENCLAW_HOME_VOLUME` (override the home volume's exact name)
-for running several agents on one host; `OPENCLAW_BRIDGE_PORT` /
-`OPENCLAW_MSTEAMS_PORT` (extra published ports, loopback-only by default) and
-`OPENCLAW_TZ` (container timezone) for channels/logging that need them; and
+for running several agents on one host; `OPENCLAW_GATEWAY_PORT` (host-side
+port for the gateway / Control UI, default `18789`) `OPENCLAW_BRIDGE_PORT` /
+`OPENCLAW_MSTEAMS_PORT` (extra published ports, loopback-only by default) — set
+any of these to remap the **host** port when the default is already taken on
+the host (the gateway always binds `18789`/`18790`/`3978` inside the container,
+so only the host side moves); `OPENCLAW_TZ` (container timezone) for
+channels/logging that need them; and
 the `OTEL_*` / `CLAUDE_WEB_*` block for OpenTelemetry export or web-session
 auth, neither of which this deployment uses by default.
 
@@ -293,7 +297,8 @@ Adds, on top of the vendored base compose file:
 
 Not used by default. Re-publishes the gateway port that
 `docker-compose.extra.yml` clears (`ports: !reset []`), bound to the **host
-loopback only** (`127.0.0.1:18789`), so the Control UI / dashboard is reachable
+loopback only** (`127.0.0.1:${OPENCLAW_GATEWAY_PORT:-18789}` — the same host
+port the base compose file uses), so the Control UI / dashboard is reachable
 in a browser for local validation and never exposed off the machine. Requires
 `OPENCLAW_GATEWAY_BIND=lan` and appending it to `COMPOSE_FILE`. See "Validating
 the coordinator (dashboard vs. local TUI)" for the enable/revert steps. Never
@@ -527,6 +532,72 @@ delegated tool authority. Consider allowlisting/mention-gating
 (`docs.openclaw.ai/gateway/security`) if that's not desired for your
 workspace.
 
+### Monitoring the Claude CLI login
+
+The Claude CLI login inside the container can expire or be revoked, and when it
+does every agent silently stops being able to think. `setup.sh` installs two
+host crontab entries for this (no separate step, on by default):
+
+| Script | Cadence | Speaks when |
+| --- | --- | --- |
+| `scripts/check-claude-login.sh` | every 5 min | only on a state **transition** (ok→down, down→ok) |
+| `scripts/claude-login-heartbeat.sh` | daily 14:00 | always — it's the liveness signal |
+
+Both run from the **host**, not inside the gateway: if the thing that died is
+Claude auth, an in-gateway agent that needs Claude to reason can't be trusted to
+check on it.
+
+Requires in `.env`: `SLACK_BOT_TOKEN` (already set if you wired up Slack above)
+and `SLACK_ALERT_CHANNEL_ID` — a channel **ID** like `C0123ABCD` (Slack's "Copy
+channel ID", not a `#name`), with the bot invited via `/invite @your-bot`. A user
+ID (`U…`) also works for a DM, but only if the token carries the `im:write`
+scope, and a bot DM is easy to miss for a once-per-outage alert — prefer a
+channel.
+
+**Prove it works without waiting for an outage:**
+```bash
+./scripts/check-claude-login.sh --test   # posts a test message; non-zero if it doesn't land
+```
+`setup.sh` runs this for you at install time and warns loudly if it fails, rather
+than leaving a monitor whose silence is indistinguishable from health.
+
+**Is it actually running?**
+```bash
+crontab -l | grep claude-login                      # both lines installed?
+tail -20 .openclaw-data/claude-login-check.log      # newest entry within ~5 min?
+grep -E 'ERROR|WARNING' .openclaw-data/claude-login-check.log | tail
+cat .openclaw-data/claude-login-state               # ok | down
+```
+Note the crontab is **per-user** — check it as the user that ran `setup.sh`
+(often `root`). Cron's `PATH` is minimal (roughly `/usr/bin:/bin`), so if
+`docker`, `jq` or `curl` live elsewhere the log will show `command not found`
+even though the same command works in your shell.
+
+**How delivery failures are handled.** The state file is committed *only* after a
+required alert is confirmed delivered (`ok:true` from Slack). If Slack rejects
+it — bad token, uninvited bot, missing scope — the transition stays uncommitted
+and the next tick retries, so the alert lands as soon as the config is fixed.
+Slack's own error code is logged with a targeted hint. (This was a real bug: a
+DOWN alert hit `missing_scope`, state was committed anyway, and every later tick
+saw `down→down` and never tried again — the alert was lost for the whole outage.)
+
+There's a third state, `unreachable`, for when the check gets **no parseable
+answer at all** (no `loggedIn` field in stdout) — a stopped stack, a missing
+image, `docker` absent from cron's `PATH`. It never alerts and never commits, so
+your own deploys won't page you and won't erase a pending down-transition.
+
+State is decided by the `loggedIn` field, deliberately **not** by the exit code:
+`claude auth status` exits non-zero when logged out — exactly what must be
+alerted on — and Compose writes routine `Container … Created` progress to
+stderr, so neither is evidence of failure. An earlier version classified on the
+exit code and went silent on a real logout.
+
+**When the login is down**, the fix is:
+```bash
+docker compose run --rm -it --entrypoint sh openclaw-cli -lc \
+  '/home/node/.local/bin/claude auth login'
+```
+
 ## Running multiple agents on one host
 
 One deployment runs one agent. To run several **independent** agents (e.g. each
@@ -743,6 +814,15 @@ The sync-owned enabling keys, verified against `openclaw config schema`:
 - **`agents.defaults.cliBackends.claude-cli.reliability.watchdog.resume.noOutputTimeoutMs`**
   — pinned to `180000` (180s) on every sync, raised from the runtime default
   to tolerate slower specialist turns without the watchdog killing a resume.
+- **`agents.list[main].name` / `.identity`** — from `coordinator.name` /
+  `coordinator.identity` in the manifest. `identity.name` drives the coordinator's
+  Slack/Discord `@mention` pattern; `identity.emoji` drives its ack-reaction.
+  Omitting `coordinator.identity` derives both from a leading emoji in
+  `coordinator.name` (e.g. `"🧭 Front Desk"` → mention `@Front Desk`, ack `🧭`).
+- **`$WORKSPACE_DIR/SOUL.md` and `/IDENTITY.md`** — regenerated alongside
+  `AGENTS.md` from `coordinator.soul`/`coordinator.identity` (a built-in
+  default router soul when `coordinator.soul` is omitted). See
+  `AGENTS-PLUGINS.md` §8 for the exact rendering rules.
 
 Routing is **prompt-driven**: the coordinator's `AGENTS.md` is **generated**
 from the manifest (routing table row per agent, from its `role`/`routeHint`) —
@@ -766,6 +846,44 @@ subagent job. `tools.agentToAgent.allow` also tightens from `["*"]` to explicit
 ids, and `session.agentToAgent.maxPingPongTurns` changes from `2` to `0`. The
 coordinator's hand-editable `AGENTS.md` becomes fully sync-owned (overwritten
 on every sync going forward).
+
+**Migrating to coordinator identity + soul (this release):** existing
+deployments gain `name` + `identity` on `agents.list[0]`, and get
+`SOUL.md`/`IDENTITY.md` written into `main`'s workspace for the first time.
+Consequences to expect on the next sync:
+
+- **`mentionPatterns` appear where there were none.** In a `requireMention`
+  Slack room the coordinator now answers to `@Front Desk` (or whatever
+  `coordinator.identity.name` resolves to) — this is the intended fix, but it
+  is a live behavior change worth announcing to users of that room.
+- **`ackReaction` starts firing** (🧭 by default) on inbound messages the
+  coordinator sees.
+- **Any hand-edits to `main`'s `SOUL.md`/`IDENTITY.md` are overwritten.** Since
+  those files were previously untracked stock scaffold (`SOUL.md` still saying
+  "You're not a chatbot... Have opinions", `IDENTITY.md` full of unfilled
+  placeholders), the sync backs up an existing `SOUL.md` to
+  `SOUL.md.pre-sync.bak` on its first overwrite **only if** it doesn't already
+  carry the sync's own `GENERATED` banner (i.e. only if it looks hand-edited).
+
+**Migrating to direct mode (this release) — read before your next sync if you
+run exactly one enabled agent:** `coordinator.mode` defaults to `"auto"`,
+which drops the coordinator entirely when exactly one agent is enabled — that
+agent starts talking to users directly. If your manifest currently has one
+enabled agent, **your next `./setup.sh --sync-agents` will flip you into
+direct mode** with no further action needed. Before that happens:
+
+- If the agent has a manifest `taskHint` (commonly a write-safety gate),
+  confirm the same rule is independently enforced in that agent's own
+  `workspace/AGENTS.md` — the manifest hint stops being injected in direct
+  mode. The sync's static lint warns loudly and prints the dropped hint text
+  verbatim so you can diff it.
+- If you are not ready for this flip yet (e.g. you haven't done the live
+  write-safety check for a payments/write-capable agent), pin
+  `coordinator: { mode: "always" }` in the manifest to keep the coordinator
+  present regardless of agent count, and switch to `"auto"` (or remove the
+  override) once you've validated it.
+- See `AGENTS-PLUGINS.md` §8.1 for the full mode matrix and what else direct
+  mode drops (relay tools, A2A, dispatch/thinking metadata).
 
 ### How the round-trip works
 
@@ -929,6 +1047,26 @@ top-level `bindings` — fully deterministic. See
 `docs.openclaw.ai/channels/channel-routing` (the `team`/`channel`/`peer` tiers
 cover Slack).
 
+### Direct mode: no coordinator at all, vs `bindings`
+
+These solve two *different* problems, even though both end with "no
+coordinator in the loop" for some traffic:
+
+- **Direct mode** (`coordinator.mode`, `AGENTS-PLUGINS.md` §8.1) applies when
+  there is genuinely **one agent on the whole box**. That agent becomes
+  `agents.list[0]` with `default: true` and talks to users directly —
+  surface-agnostic (works the same on Slack, Discord, anywhere). Pick this
+  when you're not routing at all, just running a single specialist without
+  paying for an unused router hop.
+- **`bindings`** applies when you have **multiple agents** and want
+  deterministic per-channel/workspace/user routing instead of the
+  coordinator's content-based dispatch. The coordinator (or no coordinator, if
+  every channel is bound) stays out of it; `bindings` decides directly.
+
+Default (`coordinator.mode: "auto"`) picks direct mode automatically the
+moment your manifest drops to one enabled agent — see the migration note
+above if that's an unwanted surprise on your next sync.
+
 ### Or spawn ephemeral runs instead (`sessions_spawn`)
 
 The alternative to the relay pattern is subagent spawning: the coordinator calls
@@ -963,6 +1101,15 @@ See `docs.openclaw.ai/tools/subagents`.
   environment? Use the manifest's `disableSkills`/`denyTools` to narrow it for
   this box rather than editing the package — see "Capability subtraction" in
   `AGENTS-PLUGINS.md` §7.
+- **Identity drives real behavior, not just cosmetics:** `coordinator.identity.name`
+  and `.emoji` set the coordinator's `mentionPatterns`/`ackReaction` — changing
+  them changes how users address the bot in a `requireMention` room and
+  whether/how it acknowledges inbound messages. Review them like any other
+  routing-affecting config, not just branding.
+- **One agent, `mode: "auto"`:** if you're intentionally down to a single
+  enabled agent, decide whether you want direct mode (the default) or to keep
+  the coordinator (`mode: "always"`) — see "Direct mode: no coordinator at
+  all, vs `bindings`" above.
 
 ## Troubleshooting notes learned while setting this up
 
@@ -996,6 +1143,17 @@ See `docs.openclaw.ai/tools/subagents`.
   is pinned per-session at creation, not re-read from the global default on
   every turn. Use a new `--session` key or clear the old session's entry in
   `sessions.json`.
+- **`Bind for 127.0.0.1:18789 failed: port is already allocated`** on
+  `docker compose up` — the host port is already taken by another container or
+  service (check with `docker ps` and `ss -ltnp | grep 18789`). Remap the
+  host-side port: set `OPENCLAW_GATEWAY_PORT` (and, if they collide too,
+  `OPENCLAW_BRIDGE_PORT` / `OPENCLAW_MSTEAMS_PORT`) to a free port in `.env`,
+  then `docker compose up -d`. Only the host side moves — the gateway still
+  binds `18789` inside the container, so the healthcheck and `openclaw-cli` are
+  unaffected. Remember to update anything that points at the old host port (a
+  reverse proxy's `proxy_pass`, an SSH tunnel, the browse URL below). A failed
+  `up` can leave a `Created` container that wedges the retry — clear it with
+  `docker compose down` first.
 - **`curl 127.0.0.1:18789/healthz` fails from the host** after setting
   `gateway.bind: loopback` — expected. The app is listening on the
   container's own network-namespace loopback, not the host's; Docker's port
@@ -1035,6 +1193,25 @@ See `docs.openclaw.ai/tools/subagents`.
   `Use sessions_spawn with agentId "echo-bot" to run: echo banana` — a child
   completion event means the plumbing works and the remaining issue is
   persona/provider delivery.
+- **Coordinator has no name/avatar in Slack, or won't respond to `@mention`** —
+  `coordinator.identity` was never set (or was omitted with a `coordinator.name`
+  that doesn't start with an emoji, so nothing could be derived). Set
+  `coordinator.identity.name`/`.emoji` explicitly in the manifest and re-sync;
+  confirm the change landed with `docker compose run --rm openclaw-cli config
+  get agents.list` (look for `identity` on the `main` entry) and by checking
+  `.openclaw-data/workspace/IDENTITY.md` for the same values. A stale Slack
+  client cache of the bot's profile can also lag — try a different channel or
+  restart the Slack client if config looks correct but the UI doesn't update.
+- **My single agent still answers as a router / still expects `sessions_spawn`
+  to reach it** — you're most likely in a session created before the direct-mode
+  sync landed (persona/tool-policy is frozen at session creation, same root
+  cause as the stale-session entry above). Start a fresh session. If that still
+  doesn't help, confirm direct mode actually applied: `docker compose run --rm
+  openclaw-cli config get agents.list` should show exactly one entry, with
+  `default: true` and no `id: "main"` entry present. If `main` is still there,
+  check `coordinator.mode` in the manifest (an explicit `"always"` keeps the
+  coordinator on purpose) and how many agents are `enabled` — direct mode only
+  applies with exactly one.
 - **This repo has no application source, on purpose** — don't `git clone` the
   full `openclaw/openclaw` project expecting to find more here; everything
   needed to run is in this repo (the compose files plus your `.env`) alongside

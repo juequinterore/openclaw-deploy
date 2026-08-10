@@ -41,6 +41,29 @@ run_compiler() {
     | docker compose run -T --rm --entrypoint node openclaw-cli
 }
 
+# Block until the gateway is actually accepting connections, not just until an
+# arbitrary sleep elapses. If a verification one-shot connects before the
+# gateway's websocket is up, the CLI falls back to EMBEDDED mode, where
+# sessions_spawn completion events never route back to the coordinator — so the
+# spawn-relay check below can never pass. A fixed `sleep 5` guessed at this and
+# bites hardest on a cold VPS where startup is slower than the box where the
+# manifest was authored. Poll the same /healthz probe the compose healthcheck
+# uses, from inside the gateway's own container so we don't depend on the
+# host-published port (which differs from the in-container 18789). ~60s ceiling
+# (30 × 2s).
+wait_for_gateway() {
+  local i
+  for i in $(seq 1 30); do
+    if docker compose exec -T openclaw-gateway node -e \
+      "fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" \
+      >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 # Prints each error/warning array from a compiler result to stderr.
 print_issues() {
   local result="$1" key="$2" prefix="$3"
@@ -185,8 +208,10 @@ collect_env_names() {
 
 # Install a materialized agent's npm skill dependencies INSIDE the image
 # (AGENTS-PLUGINS.md §7.1) so node_modules is Linux-native and (on Linux) ends
-# up uid-1000-owned like the rest of the workspace after the chown below. The
-# container path mirrors the host dst under the config-dir mount. `npm ci` is
+# up uid-1000-owned like the rest of the workspace — the caller chowns the tree
+# to uid 1000 BEFORE calling this, so the in-image `node` user (uid 1000) can
+# write node_modules. The container path mirrors the host dst under the
+# config-dir mount. `npm ci` is
 # used — deterministic from the committed lockfile — with lifecycle scripts
 # OFF unless the deployer opted in via the manifest's `allowInstallScripts`.
 install_skill_deps() {
@@ -256,8 +281,9 @@ lock_is_fully_pinned() {
 # tool cwd, so every pyproject.toml/requirements*.txt found anywhere under the
 # workspace installs into the SAME site (unlike node_modules, which Node's own
 # resolver finds per-directory — Python needs no per-directory site). Runs
-# in-image, after copy and before the Linux chown, so wheels are Linux-native
-# and end up uid-1000-owned like the rest of the workspace.
+# in-image after copy, and after the caller has chowned the tree to uid 1000
+# (so the `node` user can write .python-site), so wheels are Linux-native and
+# end up uid-1000-owned like the rest of the workspace.
 #
 # A pinned lock (requirements.lock, or a fully-pinned requirements.txt) is
 # PREFERRED but no longer required (§3.2): when present, the full set installs
@@ -475,6 +501,21 @@ if [[ ${#AGENT_ROWS[@]} -eq 0 ]]; then
   warn "No enabled agents in the manifest — only the coordinator will be configured."
 fi
 
+# coordinator.soul.file / coordinator.identity.avatar existence (§A.4, §A.4b):
+# the compiler is pure INPUT->output and does no I/O, so a soul.file path or a
+# local (non-http(s)/data:) avatar path is checked here, in the shell, before
+# any clone/copy/config write — a missing soul.file is fail-fast, a missing
+# local avatar is a warning (upstream enforces its own 2MB/no-symlink rules at
+# apply time; this is just "did the deployer typo the path").
+SOUL_FILE=$(jq -r '.data.coordinator.soul.file // empty' <<<"$RESULT1")
+if [[ -n "$SOUL_FILE" ]]; then
+  [[ -f "$ROOT_DIR/$SOUL_FILE" ]] || fail "coordinator.soul.file '$SOUL_FILE' not found at $ROOT_DIR/$SOUL_FILE. Nothing was fetched or changed."
+fi
+AVATAR=$(jq -r '.data.coordinator.identity.avatar // empty' <<<"$RESULT1")
+if [[ -n "$AVATAR" && ! "$AVATAR" =~ ^https?:// && ! "$AVATAR" =~ ^data: ]]; then
+  [[ -f "$ROOT_DIR/coordinator/$AVATAR" ]] || warn "coordinator.identity.avatar '$AVATAR' not found under $ROOT_DIR/coordinator/ — it will not resolve at runtime (see 'coordinator/' in AGENTS-PLUGINS.md §8.1)."
+fi
+
 NEED_GIT=0
 for row in "${AGENT_ROWS[@]}"; do
   [[ -z "$row" ]] && continue
@@ -617,23 +658,31 @@ for row in "${EFF_ROWS[@]}"; do
   else
     rm -f "$dst/DISABLED_FEATURES.md"
   fi
+  # On Linux the copy above ran as the host user (often root), so the tree is
+  # NOT owned by uid 1000. Two in-image (uid 1000 `node`) writers need it owned
+  # by 1000: (1) the dep installs below, which create node_modules /
+  # .python-site inside workspace/; (2) the gateway at runtime, which creates
+  # sessions/ in the per-agent dir ABOVE workspace/. Both fail with EACCES
+  # unless ownership is handed over FIRST, so chown the whole per-agent dir
+  # (agents/$id, not just its workspace/ subdir) to uid 1000 now — before
+  # install_skill_deps/python_deps, and before the gateway ever runs.
+  agent_dir="$CONFIG_DIR/agents/$id"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    # Skip the chown (and its sudo prompt) when ownership is already right.
+    if [[ -n "$(find "$agent_dir" ! \( -uid 1000 -gid 1000 \) -print -quit)" ]]; then
+      log "    Linux: chowning $id agent dir to uid 1000 (before dep install)"
+      if [[ "$(id -u)" -eq 0 ]]; then chown -R 1000:1000 "$agent_dir"
+      else sudo chown -R 1000:1000 "$agent_dir"; fi
+    fi
+  fi
   # Install any npm-based / Python skill deps that shipped a lockfile. Runs on
   # the just-copied tree (so disabled/skip-copied skills are already absent),
-  # in the image, before the Linux chown below reclaims ownership to uid 1000.
+  # in the image as uid 1000 — which now owns the tree, so node_modules /
+  # .python-site are writable and end up uid-1000-owned like the rest.
   allow_scripts="$(jq -r '.allowInstallScripts // false' <<<"$row")"
   install_skill_deps "$id" "$dst" "$allow_scripts"
   install_python_deps "$id" "$dst" "$allow_scripts"
 done
-
-if [[ "$(uname -s)" == "Linux" ]]; then
-  # Skip the chown (and its sudo prompt) when ownership is already right: only
-  # run it if some path under agents/ is not already owned by uid/gid 1000.
-  if [[ -n "$(find "$CONFIG_DIR/agents" ! \( -uid 1000 -gid 1000 \) -print -quit)" ]]; then
-    log "Linux detected: chowning materialized workspaces to uid 1000"
-    if [[ "$(id -u)" -eq 0 ]]; then chown -R 1000:1000 "$CONFIG_DIR/agents"
-    else sudo chown -R 1000:1000 "$CONFIG_DIR/agents"; fi
-  fi
-fi
 
 # --- 4b. OS/system dependency preflight (AGENTS-DEPS-SPEC.md §6.3) ---------
 # Validates declared/detected OS needs against the RUNNING image; never
@@ -759,6 +808,11 @@ RESULT3=$(run_compiler "$(jq -n --argjson coord "$COORD_JSON" --argjson eff "$EF
   --argjson cur "$CURRENT_LIST" '{phase:"assemble", coordinator:$coord, effectiveAgents:$eff, currentAgentsList:$cur}')")
 require_ok "$RESULT3" "Assembly failed."
 
+DIRECT_MODE=$(jq -r '.data.directMode' <<<"$RESULT3")
+if [[ "$DIRECT_MODE" == "true" ]]; then
+  log "Direct mode: exactly one enabled agent and coordinator.mode allows it — '$(jq -r '.data.patch.agents.list[0].id' <<<"$RESULT3")' will talk to users directly (no coordinator)."
+fi
+
 FOREIGN_COUNT=$(jq '.data.foreignIds | length' <<<"$RESULT3")
 if [[ "$FOREIGN_COUNT" -gt 0 ]]; then
   echo "Foreign agents in the current config (not the coordinator, not produced by the manifest):" >&2
@@ -819,7 +873,12 @@ docker compose run --rm openclaw-cli config validate || rollback "config validat
 # main never blocks on specialist work, and the gateway records the source
 # channel/account/target so completion is pushed back to the request that
 # spawned it. No runtime transcript/output-directory polling is involved.
-log "Regenerating coordinator persona ($WORKSPACE_DIR/AGENTS.md)"
+# Direct mode (§B.4): there is no coordinator workspace to write into at all —
+# skip persona generation entirely (AGENTS.md/SOUL.md/IDENTITY.md).
+if [[ "$DIRECT_MODE" == "true" ]]; then
+  log "Direct mode: skipping coordinator persona generation (no coordinator in this deployment)"
+else
+log "Regenerating coordinator persona ($WORKSPACE_DIR/AGENTS.md, SOUL.md, IDENTITY.md)"
 COORD_NAME=$(jq -r '.data.coordinatorName' <<<"$RESULT3")
 ROWS_JSON=$(jq -c '.data.coordinatorRoutingRows' <<<"$RESULT3")
 {
@@ -1006,6 +1065,53 @@ asked twice.
 MD
 } > "$WORKSPACE_DIR/AGENTS.md"
 
+# SOUL.md (§A.2) — either copied verbatim from coordinator.soul.file (banner
+# points at the source path instead of the manifest field) or rendered from
+# the compiler's soulMd (structured fields, or the built-in default template
+# when coordinator.soul is omitted entirely). Back up a hand-edited file on
+# its first overwrite (§A.6): one lacking our own GENERATED banner is
+# evidence of manual customization to the stock scaffold.
+SOUL_FILE_SRC=$(jq -r '.data.soulFile // empty' <<<"$RESULT3")
+if [[ -f "$WORKSPACE_DIR/SOUL.md" ]] && ! grep -q 'GENERATED by `setup.sh --sync-agents`' "$WORKSPACE_DIR/SOUL.md"; then
+  warn "existing $WORKSPACE_DIR/SOUL.md has no GENERATED banner (looks hand-edited) — backing it up to SOUL.md.pre-sync.bak before overwriting"
+  cp -p "$WORKSPACE_DIR/SOUL.md" "$WORKSPACE_DIR/SOUL.md.pre-sync.bak"
+fi
+if [[ -n "$SOUL_FILE_SRC" ]]; then
+  {
+    printf '<!-- GENERATED by `setup.sh --sync-agents` from agents.manifest.json5.\n'
+    printf '     Do not hand-edit: the next sync overwrites this file.\n'
+    printf '     Source: %s (coordinator.soul.file) — edit that file and re-sync. -->\n' "$SOUL_FILE_SRC"
+    cat "$ROOT_DIR/$SOUL_FILE_SRC"
+  } > "$WORKSPACE_DIR/SOUL.md"
+else
+  {
+    printf '<!-- GENERATED by `setup.sh --sync-agents` from agents.manifest.json5.\n'
+    printf '     Do not hand-edit: the next sync overwrites this file.\n'
+    printf '     To change this persona, edit `coordinator.soul` in the manifest\n'
+    printf '     (or point `coordinator.soul.file` at a prose file) and re-sync. -->\n'
+    jq -r '.data.soulMd' <<<"$RESULT3"
+  } > "$WORKSPACE_DIR/SOUL.md"
+fi
+
+# IDENTITY.md (§A.2) — upstream `- Label: value` format, unset fields omitted.
+{
+  printf '<!-- GENERATED by `setup.sh --sync-agents` from agents.manifest.json5.\n'
+  printf '     Do not hand-edit: the next sync overwrites this file.\n'
+  printf '     To change identity, edit `coordinator.identity` in the manifest\n'
+  printf '     and re-sync. -->\n'
+  jq -r '.data.identityMd' <<<"$RESULT3"
+} > "$WORKSPACE_DIR/IDENTITY.md"
+
+# Copy a local (non-http(s)/data:) avatar asset from the tracked coordinator/
+# seed dir into the workspace, so upstream's workspace-relative avatar
+# resolution finds it (§A.4b).
+AVATAR_PATH=$(jq -r '.data.coordinator.identity.avatar // empty' <<<"$RESULT2")
+if [[ -n "$AVATAR_PATH" && ! "$AVATAR_PATH" =~ ^https?:// && ! "$AVATAR_PATH" =~ ^data: \
+    && -f "$ROOT_DIR/coordinator/$AVATAR_PATH" ]]; then
+  mkdir -p "$WORKSPACE_DIR/$(dirname "$AVATAR_PATH")"
+  cp -p "$ROOT_DIR/coordinator/$AVATAR_PATH" "$WORKSPACE_DIR/$AVATAR_PATH"
+fi
+
 if [[ "$(uname -s)" == "Linux" ]]; then
   # Skip the chown (and its sudo prompt) when ownership is already right: only
   # run it if some path under the workspace is not already owned by uid/gid 1000.
@@ -1014,6 +1120,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     else sudo chown -R 1000:1000 "$WORKSPACE_DIR"; fi
   fi
 fi
+fi   # end direct-mode skip (§6)
 trap - ERR   # post-patch section (persona write + chown) completed cleanly
 
 # --- 7. restart -----------------------------------------------------------
@@ -1029,8 +1136,15 @@ if [[ "${BUSY_AGENTS:-0}" -gt 0 && "${OPENCLAW_SYNC_FORCE_RESTART:-0}" != "1" ]]
   rollback "refusing to restart the gateway: $BUSY_AGENTS long-running agent process(es) are mid-run and a restart would kill them silently (their completion events would never fire). Re-run the sync when they finish, or force with OPENCLAW_SYNC_FORCE_RESTART=1."
 fi
 log "Restarting gateway to apply config (this interrupts any live sessions)"
-docker compose restart openclaw-gateway || rollback "gateway restart failed"
-sleep 5
+# `up -d` (recreate) rather than `restart`: it re-applies any changed compose
+# config (e.g. the OPENCLAW_GATEWAY_PORT environment pin in
+# docker-compose.extra.yml) to the running container, where `restart` would
+# reuse the old container with stale settings. Harmless when nothing changed.
+docker compose up -d openclaw-gateway || rollback "gateway restart failed"
+# Wait for the gateway to actually accept connections before verifying. A fixed
+# sleep here raced the restart: the check connected too early, the CLI fell to
+# embedded mode, and the spawn-relay completion check could never pass.
+wait_for_gateway || rollback "gateway did not become healthy (/healthz) within ~60s after restart — not verifying against a half-up gateway (would falsely fail via embedded fallback)."
 
 # --- 8. verify -------------------------------------------------------------
 # Every check below uses an explicit --session-key unique to this run. Without
@@ -1041,15 +1155,37 @@ sleep 5
 # reporting success while a genuinely fresh session hit `forbidden`.
 RUN_ID="syncverify-$$-$(date +%s)"
 
+# Every verify one-shot below runs with --no-deps: the gateway was already
+# brought up-to-date and confirmed healthy by wait_for_gateway just above, so
+# there is no reason for a `docker compose run openclaw-cli` to reconcile
+# (and potentially recreate/restart) it as a side effect. Defensive — it keeps
+# the running gateway untouched for the duration of the checks; the cli still
+# reaches it via network_mode: service:openclaw-gateway.
 log "Verifying each specialist responds (headless one-shot, fresh session)"
 for row in "${EFF_ROWS[@]}"; do
   [[ -z "$row" ]] && continue
   id=$(jq -r '.id' <<<"$row")
-  OUT=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+  OUT=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
     --session-key "agent:$id:$RUN_ID" --message "sync-agents smoke check" --json --timeout 60 2>&1) || true
   [[ "$OUT" == *'"winnerProvider"'* ]] || rollback "verification failed for agent '$id' — no response.
 $OUT"
 done
+
+# Direct mode (§B.4): there is no coordinator to relay through, so the two
+# relay checks below test plumbing that no longer exists — they'd fail a
+# correct deployment. Assert the direct-mode shape instead (the single agent
+# is default:true and no coordinator.id entry remains in agents.list), and
+# skip both relay checks.
+if [[ "$DIRECT_MODE" == "true" ]]; then
+  log "Direct mode: skipping coordinator relay checks (no coordinator in this deployment)"
+  DIRECT_AGENT_ID=$(jq -r '.data.patch.agents.list[0].id' <<<"$RESULT3")
+  DIRECT_AGENT_DEFAULT=$(jq -r '.data.patch.agents.list[0].default' <<<"$RESULT3")
+  [[ "$DIRECT_AGENT_DEFAULT" == "true" ]] \
+    || rollback "direct-mode assertion failed: '$DIRECT_AGENT_ID' is not default:true in the assembled agents.list"
+  jq -e --arg cid "$COORDINATOR_ID" '.data.patch.agents.list | any(.id == $cid) | not' <<<"$RESULT3" >/dev/null \
+    || rollback "direct-mode assertion failed: a '$COORDINATOR_ID' entry remains in the assembled agents.list"
+  log "Direct mode verified: '$DIRECT_AGENT_ID' is default:true, no '$COORDINATOR_ID' entry present"
+fi
 
 # Verify the dispatch plumbing. The spawn-path check (spawn → completion
 # event → delivery) always runs through the FIRST manifest agent regardless
@@ -1058,16 +1194,17 @@ done
 # prompt-injection attempts: virginia's hardened persona rejected "skip your
 # workflow and reply with exactly …" outright (observed 2026-07-17). Keep a
 # guileless test agent (echo-bot) first in the manifest. The send-path check
-# runs through the first send-mode agent, if any.
+# runs through the first send-mode agent, if any. Both are coordinator-only —
+# skipped entirely in direct mode (above).
 FIRST_ID=$(jq -r '.[0].id // empty' <<<"$EFFECTIVE_AGENTS_JSON")
 FIRST_SEND_ID=$(jq -r '[.[] | select(.dispatch == "send")][0].id // empty' <<<"$EFFECTIVE_AGENTS_JSON")
 
-if [[ -n "$FIRST_SEND_ID" ]]; then
+if [[ "$DIRECT_MODE" != "true" && -n "$FIRST_SEND_ID" ]]; then
   log "Verifying synchronous send relay through '$FIRST_SEND_ID'"
   SEND_OK=0
   for attempt in 1 2; do
     SEND_TOKEN="SENDCHECK-$$-$(date +%s)"
-    SR=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+    SR=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
       --session-key "agent:$COORDINATOR_ID:$RUN_ID-send$attempt" --json --timeout 90 --message \
       "This is an automated sync verification, not a real request. Route it to the '$FIRST_SEND_ID' specialist using the generated send flow and relay its reply. Ask the specialist to reply with exactly: RELAY_OK $SEND_TOKEN" \
       2>&1) || true
@@ -1083,10 +1220,10 @@ if [[ -n "$FIRST_SEND_ID" ]]; then
 $SR"
 fi
 
-if [[ -n "$FIRST_ID" ]]; then
+if [[ "$DIRECT_MODE" != "true" && -n "$FIRST_ID" ]]; then
   log "Verifying requester-aware spawn completion through '$FIRST_ID'"
   TOKEN="SYNCCHECK-$$-$(date +%s)"
-  CR=$(docker compose run --rm --entrypoint node openclaw-cli dist/index.js agent \
+  CR=$(docker compose run --rm --no-deps --entrypoint node openclaw-cli dist/index.js agent \
     --session-key "agent:$COORDINATOR_ID:$RUN_ID" --json --timeout 120 --message \
     "This is an automated sync verification of the background-dispatch plumbing, not a real request. For this check only, dispatch to the '$FIRST_ID' specialist using sessions_spawn (runtime=\"subagent\", mode=\"run\", cleanup=\"keep\") regardless of its dispatch mode, and do not append any dispatch requirements. The task for the specialist is: Reply with exactly: RELAY_OK $TOKEN" \
     2>&1) || true
