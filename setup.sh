@@ -98,11 +98,9 @@ done
 # local-image deployment reproducible on any machine, not just the one it was
 # first built on.
 log "Fetching the OpenClaw image"
-if ! docker compose pull openclaw-gateway; then
-  log "Pull failed — falling back to building locally from the committed Dockerfile (expected if OPENCLAW_IMAGE is a local-only tag, not a published one)"
-  docker compose build openclaw-gateway ||
-    fail "Could not pull or build the OpenClaw image. Check OPENCLAW_IMAGE in .env, your network connection, and (if building) the Dockerfile."
-fi
+# Resolve the image tag BEFORE pulling/building — the cross-project guard below
+# has to run while the existing image is still intact.
+#
 # Not a `docker compose config | grep -m1` pipe: grep -m1 exits the instant it
 # finds a match, closing its end of the pipe early; docker compose config then
 # hits a broken-pipe write and can exit non-zero, which `pipefail` reports as
@@ -112,6 +110,47 @@ fi
 IMAGE_RESOLVED=$(docker compose config --format json 2>/dev/null \
   | jq -r '.services["openclaw-gateway"].image // empty')
 [[ "$IMAGE_RESOLVED" != "openclaw:local" ]] || fail "OPENCLAW_IMAGE still resolves to openclaw:local — check .env."
+
+# Refuse to build a tag that ANOTHER project's running containers are using.
+#
+# OPENCLAW_IMAGE is normally a local-only tag, so the pull below always fails
+# and the fallback build runs on every single setup.sh invocation. That build
+# moves the image ID even when every layer is CACHED (BuildKit re-exports a
+# fresh attestation manifest each time). If a second deployment shares the tag,
+# this rebuild retags the image out from under its RUNNING container — which
+# Compose then recreates on that project's next command, killing live sessions
+# in a deployment nobody was touching. Diagnosed live: deploying a second agent
+# silently recreated the first agent's healthy gateway ~5 minutes later, via the
+# login monitor's cron tick.
+#
+# Matching on the container's compose project label rather than a name prefix:
+# the name prefix is a formatting convention, the label is what Compose itself
+# uses to decide project membership.
+THIS_PROJECT=$(docker compose config --format json 2>/dev/null | jq -r '.name // empty')
+if [[ -n "$IMAGE_RESOLVED" && -n "$THIS_PROJECT" ]]; then
+  FOREIGN=$(docker ps --filter "ancestor=${IMAGE_RESOLVED}" \
+    --format '{{.Label "com.docker.compose.project"}}/{{.Names}}' 2>/dev/null \
+    | grep -v "^${THIS_PROJECT}/" || true)
+  if [[ -n "$FOREIGN" ]]; then
+    fail "Image tag '${IMAGE_RESOLVED}' is already in use by containers from another Compose project:
+$(printf '  %s\n' $FOREIGN)
+Building it here would retag that image out from under those RUNNING containers,
+and they would be recreated (dropping live sessions) on their next compose
+command — even though this build changes nothing.
+
+Fix: give this deployment its own image tag in .env, e.g.
+  COMPOSE_PROJECT_NAME=${THIS_PROJECT}
+  OPENCLAW_IMAGE=\${COMPOSE_PROJECT_NAME}-py:\${OPENCLAW_VERSION}
+then re-run. (.env.example ships this namespaced default; a .env copied from
+another deployment loses it.)"
+  fi
+fi
+
+if ! docker compose pull openclaw-gateway; then
+  log "Pull failed — falling back to building locally from the committed Dockerfile (expected if OPENCLAW_IMAGE is a local-only tag, not a published one)"
+  docker compose build openclaw-gateway ||
+    fail "Could not pull or build the OpenClaw image. Check OPENCLAW_IMAGE in .env, your network connection, and (if building) the Dockerfile."
+fi
 
 # --- 3. Data dirs, with the Linux uid-1000 permission fix -----------------
 log "Creating data directories"

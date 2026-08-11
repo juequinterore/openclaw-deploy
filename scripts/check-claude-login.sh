@@ -104,7 +104,22 @@ fi
 STDERR_FILE="$(mktemp "${TMPDIR:-/tmp}/claude-login-stderr.XXXXXX")"
 trap 'rm -f "$STDERR_FILE"' EXIT
 
-STATUS_JSON=$(docker compose run --rm --entrypoint sh openclaw-cli -lc \
+# --no-deps is load-bearing, not an optimization. Without it, `compose run`
+# reconciles openclaw-cli's `depends_on: openclaw-gateway` — and if the image
+# tag has moved since the gateway started, that reconcile RECREATES the running
+# gateway. Observed live: a second deployment on the same host rebuilt the
+# shared OPENCLAW_IMAGE tag (a fully-CACHED build still re-exports BuildKit's
+# attestation manifest, so the image ID changes even when every layer is
+# identical), and the very next 5-minute tick of this monitor tore down and
+# recreated the OTHER deployment's healthy gateway mid-session.
+#
+# A read-only liveness probe must never mutate the stack it observes. This
+# check only needs the CLI container's own filesystem to run `claude auth
+# status` against the shared home volume; it does not need a running gateway.
+# (setup.sh now also refuses to build a tag another project's containers are
+# running, but this flag is the defense that holds even for a legitimate
+# rebuild of this deployment's own image.)
+STATUS_JSON=$(docker compose run --rm --no-deps --entrypoint sh openclaw-cli -lc \
   '/home/node/.local/bin/claude auth status' 2>"$STDERR_FILE") || true
 DOCKER_ERR="$(cat "$STDERR_FILE" 2>/dev/null || true)"
 

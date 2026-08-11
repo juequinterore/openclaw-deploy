@@ -616,21 +616,59 @@ cd openclaw-support && ./setup.sh    # own .env, own gateway token, own volume
 cd ../openclaw-sales  && ./setup.sh
 ```
 
-- **Distinct directory names are enough** — `COMPOSE_PROJECT_NAME` defaults to
-  the directory name, so `openclaw-support` and `openclaw-sales` get separate
-  containers (`openclaw-support-openclaw-gateway-1`, …) and separate home
-  volumes (`openclaw-support_home`, `openclaw-sales_home`). If two clones would
-  share a directory name, set `COMPOSE_PROJECT_NAME` explicitly in each `.env`
-  (it's in the "Multi-agent / advanced" block of `.env.example`).
+- **Distinct directory names isolate containers and volumes** —
+  `COMPOSE_PROJECT_NAME` defaults to the directory name, so `openclaw-support`
+  and `openclaw-sales` get separate containers
+  (`openclaw-support-openclaw-gateway-1`, …) and separate home volumes
+  (`openclaw-support_home`, `openclaw-sales_home`).
+- **But give each deployment its own `OPENCLAW_IMAGE` tag** — this is the one
+  thing directory naming does *not* isolate, and the failure is silent. The
+  Python/OS-dep image is built locally (there's no registry to pull it from), so
+  every `setup.sh` run rebuilds it — and a rebuild moves the image ID *even when
+  every layer is `CACHED`*, because BuildKit re-exports a fresh attestation
+  manifest. If two deployments share a tag, whichever one builds retags the
+  image out from under the other's **running** container, which Compose then
+  recreates (dropping live sessions) on that project's next command — often
+  minutes later, via the login monitor's cron tick, in a deployment nobody was
+  touching.
+
+  `.env.example` ships a namespaced default that prevents this:
+
+  ```bash
+  COMPOSE_PROJECT_NAME=openclaw-sales                        # set it explicitly
+  OPENCLAW_IMAGE=${COMPOSE_PROJECT_NAME}-py:${OPENCLAW_VERSION}
+  ```
+
+  Set `COMPOSE_PROJECT_NAME` explicitly, not just implicitly by directory name:
+  Compose's directory inference is internal and is **not** visible to `.env`
+  interpolation, so an unset value makes the tag fall back to a shared literal.
+  The trap is a `.env` **copied from another deployment**, which carries the
+  first deployment's tag with it. `setup.sh` refuses to build a tag another
+  project's running containers are using, so this fails loudly rather than
+  silently — but fix the `.env` rather than relying on the guard.
 - **Each agent is its own Slack app** — a separate bot + app token, added via
   `channels add` into that deployment's own config. There's no shared routing.
 - **Data is already isolated** — each deployment's `./.openclaw-data/` and
   `.env` live in its own directory; nothing is shared between agents.
 - **Ports never conflict** — loopback bind + `ports: !reset []` means no host
   ports are published, so any number of agents coexist.
-- **Verify isolation** before relying on it:
-  `docker compose config | grep -E 'name:|container_name'` in each directory
-  should show distinct volume/container names.
+- **Verify isolation** before relying on it. Run in each directory:
+
+  ```bash
+  docker compose config --format json | jq -r '.name, .services["openclaw-gateway"].image'
+  ```
+
+  Both lines must differ between deployments — the project name *and* the image
+  tag. A shared tag is the one collision that survives distinct directories, and
+  its symptom (a healthy container recreated by a deploy you ran elsewhere)
+  looks nothing like an isolation bug. Cross-check what's actually running:
+
+  ```bash
+  docker ps --format '{{.Label "com.docker.compose.project"}}\t{{.Image}}\t{{.Names}}'
+  ```
+
+  If one image tag appears under two project labels, fix it before deploying
+  again.
 
 ## Subagents: requester-aware background work
 
