@@ -267,8 +267,10 @@ recommended), `enabled` (default true), plus any `openclaw.agent.json5` field as
 an **override** (including `env` and `system` — §7.2/§7.4), plus deploy-only
 subtractions `disableSkills` / `denyTools`, relay `timeoutMs` / `routeHint`,
 `allowInstallScripts` (default false — opt into npm/pip lifecycle scripts /
-sdist builds at install time, §7.1/§7.3), and `allowSystemDeps` (default false
-— opt into a package's requested `system.apt` OS packages, §7.4).
+sdist builds at install time, §7.1/§7.3), `allowSystemDeps` (default false
+— opt into a package's requested `system.apt` OS packages, §7.4), and
+`heartbeat` (unset by default — let the agent speak unprompted on a schedule;
+full field reference and mode behavior in §8.2).
 
 ### 4.1 Format note
 
@@ -861,6 +863,77 @@ flipping to direct mode — that file is the durable defense once the manifest
 hint stops being injected. A one-time live check (send the agent an
 unauthorized write request in a direct session and confirm it refuses) is the
 only way to prove the gate holds without the router in the loop.
+
+### 8.2 Proactive delivery (`heartbeat`) — mode-independent, on purpose
+
+Unlike `taskHint`/`dispatch`/`thinking` above, a manifest `heartbeat` block is
+**not** dispatch metadata the router interprets — it configures the runtime's
+own heartbeat delivery mechanism directly, per agent. It therefore behaves
+**identically in direct mode and coordinator mode**, and belongs on the
+agent's own `agents.list[]` entry in both — never on the coordinator's.
+
+Why it's an exception to "the coordinator owns user-facing delivery" (the rule
+`taskHint`/§8.1 follow): that rule is about *request/response* delivery, where
+a conversation exists for a coordinator to relay through. A heartbeat has **no
+requester** — there is no conversation to own. Routing a proactive finding
+through a coordinator would add a hop and a lossy summarization step for no
+benefit, so the agent that produced the finding delivers it directly, with or
+without a coordinator present elsewhere in the deployment.
+
+Practical effect: the exact same `heartbeat` block on an agent's entry is
+correct before and after a second agent is added (or removed) — nothing about
+it needs to change when the deployment crosses the direct/coordinator-mode
+boundary.
+
+**Field reference** (mirrors the runtime's `HeartbeatSchema`, `.strict()` — an
+unknown key is a compiler error, not a silently-ignored one):
+
+| Field | Type | Notes |
+|---|---|---|
+| `every` | string | Interval: `ms`/`s`/`m`/`h`, e.g. `"30m"`; a bare number defaults to minutes. Omit and the agent is never woken. |
+| `activeHours` | object | `{ start, end, timezone }` — quiet hours; the house default (§ below) applies when omitted. |
+| `target` | string | `"last"`, `"none"`, or a channel id. **Required for `every`/`to` to do anything** — omitting it silently resolves to `"none"` and drops every reply (this is the exact bug this feature exists to fix). |
+| `to` | string | Destination within `target`'s channel, e.g. a Slack channel ID. Supports `"${VAR_NAME}"`, resolved from this deployment's `.env` by `sync-agents.sh` at sync time — never resolved by the compiler (it is value-blind by design). |
+| `directPolicy` | `"allow"` \| `"block"` | Gates DM delivery. House default: `"block"` (§ below) — an agent must opt in to DM a person. |
+| `accountId` | string | Which channel account, if more than one is configured. |
+| `prompt` | string | Overrides the default heartbeat prompt ("Read HEARTBEAT.md… reply HEARTBEAT_OK if nothing needs attention"). |
+| `session` | string | Session key to reuse, if not isolated. |
+| `isolatedSession` | boolean | Run each poll in a clean session instead of the agent's main one — keeps recurring polls from accreting context. |
+| `skipWhenBusy` | boolean | Defer the poll if the agent is mid-task, instead of running concurrently. |
+| `timeoutSeconds` | number | Per-poll run budget. |
+| `lightContext` | boolean | Trim context for a cheap, frequent poll. |
+| `ackMaxChars` | number | How much extra text a `HEARTBEAT_OK` reply may carry and still count as silent. |
+| `model` | string | Override the model for heartbeat runs only. |
+
+**Deploy-only, deliberately** — same reasoning as `allowInstallScripts`
+(§4/§7.1): whether an agent may speak unprompted, and into which destination,
+is the deployer's security/product decision, not something an agent package
+gets to request for itself. `heartbeat` is rejected with a hard error if a
+package's own `openclaw.agent.json5` declares it.
+
+**No template-blessed default destination.** The compiler never fills in
+`target`/`to` — every heartbeat-enabled agent names its own, even when several
+agents in one deployment happen to share a destination (point them at the same
+`${VAR}` explicitly; the template blesses no shared name). This is why the
+existing `SLACK_ALERT_CHANNEL_ID` (infrastructure liveness, written by the host
+login-monitor cron, often a DM to the operator) must never become a heartbeat
+default: different audience, different retention, and defaulting a heartbeat
+to a `U…` DM id would trip the `doctor` security check that `directPolicy`
+exists to satisfy.
+
+**House policy defaults** (`directPolicy: "block"`, and a conservative
+`activeHours` window) are materialized by the compiler into every emitted
+`heartbeat` block that doesn't set its own value for that field — there is no
+separate manifest knob for this; it is a constant baked into
+`scripts/lib/manifest-compiler.js`, because the runtime does not deep-merge a
+per-agent `heartbeat` block with `agents.defaults.heartbeat` (a per-agent block
+replaces wholesale). Set `directPolicy`/`activeHours` explicitly on an agent's
+own `heartbeat` block to override the house default for that agent.
+
+**Agent-side contract:** see `NEW-AGENT-GUIDE.md` §3.6 — from the agent's own
+prompt, this is just "reply `HEARTBEAT_OK` or return the finding as your
+reply." No channel SDK, no per-agent bot token, no reading `heartbeat.to` (the
+agent's prompt never sees deploy-side config).
 
 ## 9. Memory policy: seed-only
 

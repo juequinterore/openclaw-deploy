@@ -1025,6 +1025,50 @@ for the full package contract (a git repo with `openclaw.agent.json5` +
    refresh but its accumulated memory (anything past the seed `MEMORY.md`) is
    preserved.
 
+### Letting an agent speak unprompted (`heartbeat`)
+
+By default an agent only ever replies to a message. To let one post findings
+on its own schedule — a research pipeline surfacing a lead, a monitor flagging
+an anomaly — add a `heartbeat` block to its `agents.manifest.json5` entry:
+
+```json5
+{ source: "git@bitbucket.org:57blocks/hunter.git", ref: "…",
+  heartbeat: {
+    every: "30m",
+    target: "slack",
+    to: "${SLACK_HUNTER_CHANNEL_ID}",   // this agent's OWN destination var
+    isolatedSession: true,
+    skipWhenBusy: true,
+  },
+},
+```
+
+Then in `.env`:
+```
+SLACK_HUNTER_CHANNEL_ID=C0123ABCD
+```
+
+Two things that are easy to get wrong:
+
+- **This is a different destination from `SLACK_ALERT_CHANNEL_ID`** (used by
+  the host login-monitor cron, §"Monitoring the Claude CLI login" above).
+  Never point a heartbeat at it — that var is often a DM to the operator, and
+  reusing it here would DM your work product to whoever babysits the box.
+  Give every heartbeat-enabled agent its own `SLACK_<AGENT>_CHANNEL_ID`.
+- **`to` needs `target` set too**, or the heartbeat silently resolves to no
+  destination and nothing is ever delivered. The sync warns loudly if you set
+  one without the other, and fails outright (before touching anything) if
+  `to` references a `${VAR}` that isn't set in `.env`.
+- **`/invite` the bot into the destination channel** — same requirement as any
+  other Slack channel the bot posts to.
+
+`directPolicy`/`activeHours` default to a safe house policy (block DMs, no
+overnight wakeups) unless the agent's own block overrides them. Full field
+reference and how this interacts with direct vs. coordinator mode:
+`AGENTS-PLUGINS.md` §8.2. What the agent's own prompt needs to do to use this
+(reply `HEARTBEAT_OK` or return its finding verbatim): `NEW-AGENT-GUIDE.md`
+§3.6 — that part lives in the agent's own repo, not here.
+
 ### Python & OS-level agent dependencies
 
 A plugged-in agent may ship Python code (`pyproject.toml`/`requirements*.txt`)

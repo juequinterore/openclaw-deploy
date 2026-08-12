@@ -206,6 +206,36 @@ collect_env_names() {
   done | sort -u
 }
 
+# Resolve the value of ONE named env var from the same sources/parsing as
+# collect_env_names, in the same precedence order (later file wins — mirrors
+# ROOT_DIR/.env being the base and CONFIG_DIR/.env being the gateway's own
+# state-dir overlay). Unlike collect_env_names, this DOES return a value — it
+# is the one place in this repo allowed to (PLAN-proactive-agent-delivery.md
+# §4.4: "sync-agents.sh substitutes the value... using the same sources
+# collect_env_names reads"). Prints nothing (and returns 1) if unset or empty.
+resolve_env_value() {
+  local want="$1"; shift
+  local f line key val found=""
+  for f in "$@"; do
+    [[ -f "$f" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      if [[ "$line" == export[[:space:]]* ]]; then
+        line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}"
+      fi
+      [[ "$line" == \#* || "$line" != *=* ]] && continue
+      key="${line%%=*}"; val="${line#*=}"
+      [[ "$key" == "$want" ]] || continue
+      [[ -z "$val" ]] && continue                     # present-but-empty == missing
+      # Strip one layer of matching quotes, same as typical .env consumers.
+      if [[ "$val" == \"*\" || "$val" == \'*\' ]]; then val="${val:1:-1}"; fi
+      found="$val"
+    done < "$f"
+  done
+  [[ -n "$found" ]] || return 1
+  printf '%s' "$found"
+}
+
 # Install a materialized agent's npm skill dependencies INSIDE the image
 # (AGENTS-PLUGINS.md §7.1) so node_modules is Linux-native and (on Linux) ends
 # up uid-1000-owned like the rest of the workspace — the caller chowns the tree
@@ -634,6 +664,46 @@ if [[ ${#MISSING_REQUIRED[@]} -gt 0 ]]; then
   echo "Required environment variables are missing (or empty) in the deployment .env:" >&2
   printf '  - %s\n' "${MISSING_REQUIRED[@]}" >&2
   fail "Set them in $ROOT_DIR/.env, then re-run. Secrets never go in an agent repo (names shown above, values are yours to fill)."
+fi
+
+# --- 3c. resolve ${VAR} placeholders in heartbeat destinations -------------
+# The compiler is value-blind by design (§4.4) — it accepts heartbeat.to/
+# target/accountId/session/prompt verbatim, including any "${NAME}"
+# placeholder, and only records the referenced name. Substitution happens
+# HERE, using the same sources collect_env_names reads. Fail loud on an unset
+# or empty var: silently degrading to an unresolved "${NAME}" string would
+# make heartbeat.to a literal, nonsense destination, and an unset heartbeat.to
+# with target still set is NOT the same failure this plan's §2 root-caused
+# (target absent -> "none") — so this must be caught here, not left to surface
+# as a confusing runtime delivery error.
+declare -a MISSING_HEARTBEAT_VARS=()
+HEARTBEAT_VAR_FIELDS=(to target accountId session prompt)
+mapfile -t HB_ROWS < <(jq -c '.[] | select(.heartbeat != null)' <<<"$EFFECTIVE_AGENTS_JSON")
+if [[ ${#HB_ROWS[@]} -gt 0 ]]; then
+  log "Resolving \${VAR} placeholders in heartbeat destinations"
+fi
+for row in "${HB_ROWS[@]}"; do
+  [[ -z "$row" ]] && continue
+  id=$(jq -r '.id' <<<"$row")
+  for field in "${HEARTBEAT_VAR_FIELDS[@]}"; do
+    raw=$(jq -r --arg f "$field" '.heartbeat[$f] // empty' <<<"$row")
+    [[ -z "$raw" ]] && continue
+    if [[ "$raw" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ ]]; then
+      var_name="${BASH_REMATCH[1]}"
+      if value=$(resolve_env_value "$var_name" "$ROOT_DIR/.env" "$CONFIG_DIR/.env"); then
+        EFFECTIVE_AGENTS_JSON=$(jq -c --arg id "$id" --arg f "$field" --arg v "$value" '
+          map(if .id == $id then .heartbeat[$f] = $v else . end)
+        ' <<<"$EFFECTIVE_AGENTS_JSON")
+      else
+        MISSING_HEARTBEAT_VARS+=("$id: heartbeat.$field references \${$var_name}, which is unset (or empty) in the deployment .env")
+      fi
+    fi
+  done
+done
+if [[ ${#MISSING_HEARTBEAT_VARS[@]} -gt 0 ]]; then
+  echo "Heartbeat destination variables are missing (or empty) in the deployment .env:" >&2
+  printf '  - %s\n' "${MISSING_HEARTBEAT_VARS[@]}" >&2
+  fail "Set them in $ROOT_DIR/.env, then re-run. An unresolved heartbeat destination would otherwise silently degrade to target \"none\" (PLAN-proactive-agent-delivery.md §2/§4.4) — nothing was copied or written."
 fi
 
 # --- 4. mirror-copy workspaces, skip disabled skills, chown on Linux ----

@@ -35,9 +35,15 @@ const PACKAGE_FIELDS = new Set([
 // same idea for root-level OS packages (AGENTS-DEPS-SPEC.md §6.1) — a package
 // may *declare* `system.apt`, but it only takes effect when the deployer opts
 // in on this box.
+// `heartbeat` is deploy-only for the same reason as `allowInstallScripts`: an
+// agent package may want to speak proactively, but whether it may — and into
+// which destination — is the deployer's call (PLAN-proactive-agent-delivery.md
+// §4.1). Kept out of PACKAGE_FIELDS so an agent repo can't provision its own
+// outbound broadcast.
 const MANIFEST_ONLY_FIELDS = new Set([
   "source", "ref", "enabled", "disableSkills", "denyTools", "timeoutMs",
   "routeHint", "taskHint", "thinking", "dispatch", "allowInstallScripts", "allowSystemDeps",
+  "heartbeat",
 ]);
 // How the coordinator reaches this specialist. "spawn" (default): one-shot
 // background job via sessions_spawn with requester-bound completion delivery
@@ -78,12 +84,44 @@ const SYSTEM_FIELDS = new Set(["apt", "playwrightBrowsers"]);
 // POSIX-ish env var name (what a shell and Node both accept as a key).
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+// Mirrors the runtime's HeartbeatSchema (.strict()) — PLAN-proactive-agent-
+// delivery.md §3/§4.3. Unknown keys must be rejected here, before the file is
+// written, or a typo fails `config validate` after the fact.
+const HEARTBEAT_FIELDS = new Set([
+  "every", "activeHours", "target", "to", "directPolicy", "accountId",
+  "prompt", "session", "isolatedSession", "skipWhenBusy", "timeoutSeconds",
+  "lightContext", "ackMaxChars", "model",
+]);
+const HEARTBEAT_ACTIVE_HOURS_FIELDS = new Set(["start", "end", "timezone"]);
+const HEARTBEAT_DIRECT_POLICIES = new Set(["allow", "block"]);
+// `every` duration: an integer/decimal followed by an optional unit
+// (ms/s/m/h); a bare number defaults to minutes, per parseDurationMs (§3).
+const DURATION_RE = /^\d+(\.\d+)?(ms|s|m|h)?$/i;
+// `${NAME}` — a value-blind placeholder resolved later by sync-agents.sh
+// (§4.4), never by the compiler.
+const VAR_PLACEHOLDER_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+
 const COORDINATOR_DEFAULTS = {
   id: "main",
   name: "🧭 Front Desk",
   maxPingPongTurns: 0,
   defaultTimeoutMs: 180000,
   mode: "auto",
+};
+
+// House heartbeat policy (PLAN-proactive-agent-delivery.md §4.6) — constants,
+// not manifest input: `directPolicy: "block"` clears the `doctor` security
+// finding and stops any agent DMing a person by accident; `activeHours`
+// stops anything waking someone at 03:00. Applied to every emitted per-agent
+// heartbeat block that doesn't already set its own value for a given field
+// (the runtime does not deep-merge agents.defaults.heartbeat with a per-agent
+// block — a per-agent heartbeat replaces wholesale — so these are
+// materialized directly into each entry here, not emitted as a separate
+// defaults key). Deliberately excludes `target`/`to`: no template-blessed
+// destination (§4.2).
+const HEARTBEAT_HOUSE_DEFAULTS = {
+  directPolicy: "block",
+  activeHours: { start: "08:00", end: "21:00", timezone: "UTC" },
 };
 
 // Owner-approved default router soul (PLAN §A.1b) — rendered whenever
@@ -317,6 +355,98 @@ function normalizeSystem(system, label, errors) {
   return out;
 }
 
+// Validate and normalize a manifest-only `heartbeat` block
+// (PLAN-proactive-agent-delivery.md §3/§4.1/§4.3). Deploy-only — callers must
+// never accept this from a package's own openclaw.agent.json5 (enforced by
+// keeping it out of PACKAGE_FIELDS, checked separately in lintPostfetch).
+// `to`/`target`/`accountId`/`session`/`prompt` are passed through verbatim,
+// including any `${VAR}` placeholder — resolution happens in sync-agents.sh
+// (§4.4), never here (the compiler is value-blind). Pushes problems onto
+// `errors`/`warnings` and returns a normalized block, or undefined when no
+// `heartbeat` was declared at all.
+function normalizeHeartbeat(heartbeat, label, errors, warnings) {
+  if (heartbeat === undefined) return undefined;
+  if (!isPlainObject(heartbeat)) {
+    errors.push(`${label}: 'heartbeat' must be an object`);
+    return undefined;
+  }
+  errors.push(...unknownFieldErrors(heartbeat, HEARTBEAT_FIELDS, `${label}.heartbeat`));
+  const out = {};
+
+  if (heartbeat.every !== undefined) {
+    if (typeof heartbeat.every !== "string" || !DURATION_RE.test(heartbeat.every.trim())) {
+      errors.push(`${label}.heartbeat.every: must be a duration like "30m", "2h", "45s" (got ${JSON.stringify(heartbeat.every)})`);
+    } else {
+      out.every = heartbeat.every.trim();
+    }
+  }
+
+  if (heartbeat.activeHours !== undefined) {
+    if (!isPlainObject(heartbeat.activeHours)) {
+      errors.push(`${label}.heartbeat.activeHours: must be an object`);
+    } else {
+      errors.push(...unknownFieldErrors(heartbeat.activeHours, HEARTBEAT_ACTIVE_HOURS_FIELDS, `${label}.heartbeat.activeHours`));
+      const ah = {};
+      for (const field of ["start", "end", "timezone"]) {
+        if (heartbeat.activeHours[field] === undefined) continue;
+        if (typeof heartbeat.activeHours[field] !== "string" || !heartbeat.activeHours[field].trim()) {
+          errors.push(`${label}.heartbeat.activeHours.${field}: must be a non-empty string`);
+        } else {
+          ah[field] = heartbeat.activeHours[field].trim();
+        }
+      }
+      out.activeHours = ah;
+    }
+  }
+
+  for (const field of ["target", "to", "accountId", "session", "prompt"]) {
+    if (heartbeat[field] === undefined) continue;
+    if (typeof heartbeat[field] !== "string" || !heartbeat[field].trim()) {
+      errors.push(`${label}.heartbeat.${field}: must be a non-empty string`);
+    } else {
+      out[field] = heartbeat[field].trim();
+    }
+  }
+
+  if (heartbeat.directPolicy !== undefined) {
+    if (typeof heartbeat.directPolicy !== "string" || !HEARTBEAT_DIRECT_POLICIES.has(heartbeat.directPolicy)) {
+      errors.push(`${label}.heartbeat.directPolicy: must be one of ${[...HEARTBEAT_DIRECT_POLICIES].join("/")} (got ${JSON.stringify(heartbeat.directPolicy)})`);
+    } else {
+      out.directPolicy = heartbeat.directPolicy;
+    }
+  }
+
+  for (const field of ["isolatedSession", "skipWhenBusy", "lightContext"]) {
+    if (heartbeat[field] === undefined) continue;
+    if (typeof heartbeat[field] !== "boolean") {
+      errors.push(`${label}.heartbeat.${field}: must be a boolean`);
+    } else {
+      out[field] = heartbeat[field];
+    }
+  }
+
+  for (const field of ["timeoutSeconds", "ackMaxChars"]) {
+    if (heartbeat[field] === undefined) continue;
+    if (!(typeof heartbeat[field] === "number" && Number.isFinite(heartbeat[field]) && heartbeat[field] > 0)) {
+      errors.push(`${label}.heartbeat.${field}: must be a positive finite number`);
+    } else {
+      out[field] = heartbeat[field];
+    }
+  }
+
+  // §4.3.3/§4.3.4 — the exact silent-drop bug this feature exists to prevent:
+  // `every` with no `target` never resolves ("none", §2), and `to` alone
+  // (no `target`) is inert (targets-CEmdA82a.js:33-40's rawTarget branch).
+  if (out.every !== undefined && out.target === undefined) {
+    warnings.push(`${label}.heartbeat: 'every' is set but 'target' is not — the heartbeat will resolve to target "none" and silently drop every reply (PLAN-proactive-agent-delivery.md §2). Set 'target'.`);
+  }
+  if (out.to !== undefined && out.target === undefined) {
+    warnings.push(`${label}.heartbeat: 'to' is set but 'target' is not — 'to' alone never resolves a destination. Set 'target'.`);
+  }
+
+  return out;
+}
+
 // Cosmetic only (staging-dir naming) — not load-bearing for correctness.
 function slugify(source) {
   let s = String(source).trim().toLowerCase();
@@ -479,6 +609,7 @@ function parseManifest(manifestText) {
     // fetch). A package-side env block is validated later, in post-fetch.
     const envOverride = normalizeEnv(entry.env, label, errors);
     const systemOverride = normalizeSystem(entry.system, label, errors);
+    const heartbeatOverride = normalizeHeartbeat(entry.heartbeat, label, errors, warnings);
     if (entry.allowInstallScripts !== undefined && typeof entry.allowInstallScripts !== "boolean") {
       errors.push(`${label}: 'allowInstallScripts' must be a boolean`);
     }
@@ -522,6 +653,7 @@ function parseManifest(manifestText) {
         taskHint: entry.taskHint,
         thinking: entry.thinking,
         dispatch: entry.dispatch,
+        heartbeat: heartbeatOverride,
       },
     });
   });
@@ -726,6 +858,7 @@ function lintPostfetch(input) {
       allowInstallScripts: a.allowInstallScripts === true,
       system: effectiveSystem || undefined,
       allowSystemDeps: a.allowSystemDeps === true,
+      heartbeat: ov.heartbeat || undefined,
     });
   }
 
@@ -802,6 +935,18 @@ function assemble(input) {
     if (a.identity) entry.identity = a.identity;
     if (a.skills !== undefined) entry.skills = a.skills;
     if (a.tools) entry.tools = a.tools;
+    // §4.5 — the agent that owns the output carries the heartbeat, unchanged
+    // across direct mode and coordinator mode (mode-independence requirement).
+    // §4.6 — house policy fills in any field the agent's own block left unset
+    // (a per-agent heartbeat is NOT deep-merged with defaults by the runtime,
+    // so it is materialized here, once, per entry).
+    if (a.heartbeat) {
+      entry.heartbeat = {
+        directPolicy: HEARTBEAT_HOUSE_DEFAULTS.directPolicy,
+        activeHours: HEARTBEAT_HOUSE_DEFAULTS.activeHours,
+        ...a.heartbeat,
+      };
+    }
     return entry;
   });
 

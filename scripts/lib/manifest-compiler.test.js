@@ -878,6 +878,207 @@ test("B23: coordinator-mode regression — tool set/subagent timeout/send-unlock
   ]);
 });
 
+// =====================================================================
+// heartbeat — PLAN-proactive-agent-delivery.md
+// =====================================================================
+
+test("heartbeat: accepted on a manifest entry (no error)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    heartbeat: { every: "30m", target: "slack", to: "C0123ABCD" },
+  }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+});
+
+test("heartbeat: unknown sub-field errors naming 'heartbeat'", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { bogus: true } }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("heartbeat") && e.includes("bogus")), res.errors.join("\n"));
+});
+
+test("heartbeat: directPolicy 'sometimes' errors", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { directPolicy: "sometimes" } }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("directPolicy")), res.errors.join("\n"));
+});
+
+test("heartbeat: every 'notaduration' errors", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { every: "notaduration" } }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("every")), res.errors.join("\n"));
+});
+
+test("heartbeat: every accepts ms/s/m/h and a bare number", () => {
+  for (const every of ["30m", "45s", "2h", "1500ms", "10"]) {
+    const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { every, target: "slack" } }));
+    const res = lintStatic({ manifestText });
+    assert.strictEqual(res.ok, true, `expected ok for every=${every}: ${JSON.stringify(res)}`);
+  }
+});
+
+test("heartbeat: 'every' without 'target' warns, still ok", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { every: "30m" } }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.ok(res.warnings.some((w) => w.includes("heartbeat") && w.includes("target")), res.warnings.join("\n"));
+});
+
+test("heartbeat: 'to' without 'target' warns", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ heartbeat: { to: "C0123ABCD" } }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.ok(res.warnings.some((w) => w.includes("heartbeat") && w.includes("'to'")), res.warnings.join("\n"));
+});
+
+test("heartbeat: in a package's openclaw.agent.json5 is a post-fetch error (deploy-only)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({}));
+  const packages = [
+    pkgDoc({ agentJson5Text: JSON.stringify({ id: "widget", heartbeat: { every: "30m" } }) }),
+  ];
+  const res = lintPostfetch({ manifestText, packages });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("heartbeat")), res.errors.join("\n"));
+});
+
+test("heartbeat: block round-trips unmodified into the emitted entry (fields it set)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    role: "Widgets.",
+    heartbeat: {
+      every: "30m",
+      target: "slack",
+      to: "C0123ABCD",
+      directPolicy: "allow",
+      isolatedSession: true,
+      skipWhenBusy: true,
+    },
+  }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  const asm = assemble({
+    coordinator: { ...COORDINATOR_DEFAULTS, mode: "never" },
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  const entry = asm.data.patch.agents.list[0];
+  assert.strictEqual(entry.heartbeat.every, "30m");
+  assert.strictEqual(entry.heartbeat.target, "slack");
+  assert.strictEqual(entry.heartbeat.to, "C0123ABCD");
+  assert.strictEqual(entry.heartbeat.directPolicy, "allow");
+  assert.strictEqual(entry.heartbeat.isolatedSession, true);
+  assert.strictEqual(entry.heartbeat.skipWhenBusy, true);
+});
+
+test("heartbeat: to '${VAR}' passes the compiler verbatim (resolution is sync-agents.sh's job)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    heartbeat: { every: "30m", target: "slack", to: "${SLACK_HUNTER_CHANNEL_ID}" },
+  }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  assert.strictEqual(post.data.effectiveAgents[0].heartbeat.to, "${SLACK_HUNTER_CHANNEL_ID}");
+});
+
+test("heartbeat: activeHours unknown sub-field errors", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    heartbeat: { activeHours: { start: "08:00", end: "20:00", bogus: "x" } },
+  }));
+  const res = lintStatic({ manifestText });
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("activeHours") && e.includes("bogus")), res.errors.join("\n"));
+});
+
+test("heartbeat: no default 'to' or 'every' is ever injected (no template-blessed destination)", () => {
+  const manifestText = JSON.stringify(baseManifestObj({ role: "Widgets." }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  const asm = assemble({
+    coordinator: { ...COORDINATOR_DEFAULTS, mode: "never" },
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  assert.strictEqual(asm.data.patch.agents.list[0].heartbeat, undefined);
+});
+
+// Regression guard (user-specified): an agent that declares `heartbeat` but
+// leaves `directPolicy` unset must NOT silently inherit an unsafe default —
+// the house default ("block") must be materialized into the emitted entry, or
+// this reproduces the exact DM-leak `doctor` flags (§4.2/§4.6).
+test("heartbeat: house directPolicy/activeHours default fill in when the agent's own block omits them", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    role: "Widgets.",
+    heartbeat: { every: "30m", target: "slack", to: "C0123ABCD" },
+  }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  assert.strictEqual(post.ok, true, JSON.stringify(post));
+  const asm = assemble({
+    coordinator: { ...COORDINATOR_DEFAULTS, mode: "never" },
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  assert.strictEqual(asm.ok, true, JSON.stringify(asm));
+  const hb = asm.data.patch.agents.list[0].heartbeat;
+  assert.strictEqual(hb.directPolicy, "block");
+  assert.deepStrictEqual(hb.activeHours, { start: "08:00", end: "21:00", timezone: "UTC" });
+});
+
+test("heartbeat: an agent's own directPolicy/activeHours override the house default", () => {
+  const manifestText = JSON.stringify(baseManifestObj({
+    role: "Widgets.",
+    heartbeat: {
+      every: "30m", target: "slack", to: "C0123ABCD",
+      directPolicy: "allow",
+      activeHours: { start: "00:00", end: "23:59", timezone: "America/Bogota" },
+    },
+  }));
+  const post = lintPostfetch({ manifestText, packages: [pkgDoc({})] });
+  const asm = assemble({
+    coordinator: { ...COORDINATOR_DEFAULTS, mode: "never" },
+    effectiveAgents: post.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  const hb = asm.data.patch.agents.list[0].heartbeat;
+  assert.strictEqual(hb.directPolicy, "allow");
+  assert.deepStrictEqual(hb.activeHours, { start: "00:00", end: "23:59", timezone: "America/Bogota" });
+});
+
+test("heartbeat: mode-independence — same block emits unchanged in direct mode and coordinator mode", () => {
+  const heartbeat = { every: "30m", target: "slack", to: "C0123ABCD" };
+  // Direct mode: exactly one enabled agent.
+  const directManifest = JSON.stringify(baseManifestObj({ role: "Widgets.", heartbeat }));
+  const directPost = lintPostfetch({ manifestText: directManifest, packages: [pkgDoc({})] });
+  assert.strictEqual(directPost.data.directMode, true);
+  const directAsm = assemble({
+    coordinator: directPost.data.coordinator,
+    effectiveAgents: directPost.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  const directEntry = directAsm.data.patch.agents.list.find((e) => e.id === "widget");
+
+  // Coordinator mode: a second agent enabled, same heartbeat block on "widget".
+  const coordManifestText = JSON.stringify({
+    agents: [
+      { source: "../local-pkg", ref: null, id: "widget", role: "Widgets.", heartbeat },
+      { source: "../other-pkg", ref: null, id: "other", role: "Other." },
+    ],
+  });
+  const coordPost = lintPostfetch({
+    manifestText: coordManifestText,
+    packages: [pkgDoc({}), pkgDoc({ slug: "other-pkg" })],
+  });
+  assert.strictEqual(coordPost.data.directMode, false);
+  const coordAsm = assemble({
+    coordinator: coordPost.data.coordinator,
+    effectiveAgents: coordPost.data.effectiveAgents,
+    currentAgentsList: [],
+  });
+  const coordEntry = coordAsm.data.patch.agents.list.find((e) => e.id === "widget");
+
+  assert.deepStrictEqual(directEntry.heartbeat, coordEntry.heartbeat);
+});
+
 console.log(`manifest-compiler.test.js: ${passed} passed`);
 if (process.exitCode) {
   console.error("manifest-compiler.test.js: FAILURES ABOVE");
