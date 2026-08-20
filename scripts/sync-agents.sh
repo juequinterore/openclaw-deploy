@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Implements `./setup.sh --sync-agents` (AGENTS-PLUGINS.md §11). Pulls in
+# Implements `./setup.sh --sync-agents` (spec/AGENTS-PLUGINS.md §11). Pulls in
 # externally-maintained OpenClaw agents declared in agents.manifest.json5,
 # pinned to a git ref, and wires them into the running gateway behind the
 # coordinator. setup.sh is a thin entry point that execs this file.
@@ -22,7 +22,7 @@ for arg in "$@"; do
   case "$arg" in
     --prune) PRUNE=1 ;;
     -h|--help)
-      printf 'Usage: scripts/sync-agents.sh [--prune]\n\n  --prune  Confirm removal of agents.list entries that are neither the\n           coordinator nor produced by agents.manifest.json5 (AGENTS-PLUGINS.md\n           §5.1). Without it, the sync aborts and lists them.\n\nNormally invoked as: ./setup.sh --sync-agents [--prune]\n'
+      printf 'Usage: scripts/sync-agents.sh [--prune]\n\n  --prune  Confirm removal of agents.list entries that are neither the\n           coordinator nor produced by agents.manifest.json5 (spec/AGENTS-PLUGINS.md\n           §5.1). Without it, the sync aborts and lists them.\n\nNormally invoked as: ./setup.sh --sync-agents [--prune]\n'
       exit 0 ;;
     *) fail "Unknown argument: $arg (try --help)" ;;
   esac
@@ -35,7 +35,7 @@ STAGING_ROOT="$ROOT_DIR/.agents-src"
 # --- helpers -----------------------------------------------------------
 
 # Runs the embedded node/json5 logic inside the pinned image (no host node
-# dependency — AGENTS-PLUGINS.md §4.1). $1 = INPUT as a JSON string.
+# dependency — spec/AGENTS-PLUGINS.md §4.1). $1 = INPUT as a JSON string.
 run_compiler() {
   { printf 'const INPUT = %s;\n' "$1"; cat "$COMPILER"; } \
     | docker compose run -T --rm --entrypoint node openclaw-cli
@@ -85,7 +85,7 @@ require_ok() {
 }
 
 # SKILL.md frontmatter `name:` (falls back to the dir basename elsewhere) —
-# matches the runtime's own resolution (AGENTS-PLUGINS.md §7, verified
+# matches the runtime's own resolution (spec/AGENTS-PLUGINS.md §7, verified
 # against dist/workspace-*.js's hasLoadableSkillFrontmatter).
 skill_frontmatter_name() {
   local skill_md="$1"
@@ -101,7 +101,7 @@ skill_frontmatter_name() {
   ' "$skill_md"
 }
 
-# Protected paths inside a workspace/ (AGENTS-PLUGINS.md §6): never deleted or
+# Protected paths inside a workspace/ (spec/AGENTS-PLUGINS.md §6): never deleted or
 # overwritten by a sync. MEMORY.md is protected only once it exists (seed-only
 # — §9): a fresh workspace still gets the package's seed on first sync.
 is_protected_path() {
@@ -186,7 +186,7 @@ write_disabled_features_md() {
 # the deployment's secret sources. This is what the container process actually
 # sees: docker-compose loads ROOT_DIR/.env via `env_file` into both services,
 # and OpenClaw additionally loads the state-dir .env at gateway start. A name
-# present with a non-empty value in EITHER counts as provided (AGENTS-PLUGINS.md
+# present with a non-empty value in EITHER counts as provided (spec/AGENTS-PLUGINS.md
 # §7.2). Only names are ever read out — values stay in the file.
 collect_env_names() {
   local f line key val
@@ -210,7 +210,7 @@ collect_env_names() {
 # collect_env_names, in the same precedence order (later file wins — mirrors
 # ROOT_DIR/.env being the base and CONFIG_DIR/.env being the gateway's own
 # state-dir overlay). Unlike collect_env_names, this DOES return a value — it
-# is the one place in this repo allowed to (PLAN-proactive-agent-delivery.md
+# is the one place in this repo allowed to (spec/PLAN-proactive-agent-delivery.md
 # §4.4: "sync-agents.sh substitutes the value... using the same sources
 # collect_env_names reads"). Prints nothing (and returns 1) if unset or empty.
 resolve_env_value() {
@@ -237,7 +237,7 @@ resolve_env_value() {
 }
 
 # Install a materialized agent's npm skill dependencies INSIDE the image
-# (AGENTS-PLUGINS.md §7.1) so node_modules is Linux-native and (on Linux) ends
+# (spec/AGENTS-PLUGINS.md §7.1) so node_modules is Linux-native and (on Linux) ends
 # up uid-1000-owned like the rest of the workspace — the caller chowns the tree
 # to uid 1000 BEFORE calling this, so the in-image `node` user (uid 1000) can
 # write node_modules. The container path mirrors the host dst under the
@@ -281,7 +281,7 @@ install_skill_deps() {
 }
 
 # Is a requirements file fully pinned (every requirement fixed to one version)?
-# Returns 0 if so, 1 otherwise (AGENTS-DEPS-SPEC.md §3.2). A line is "pinned
+# Returns 0 if so, 1 otherwise (spec/AGENTS-DEPS-SPEC.md §3.2). A line is "pinned
 # enough" when it is a comment/blank, an option/hash/continuation line (starts
 # with '-', e.g. '--hash=', '-e', '--index-url'), carries a '==' version pin, or
 # is a direct URL/VCS reference ('pkg @ https://…', 'git+https://…@sha') — those
@@ -305,7 +305,7 @@ lock_is_fully_pinned() {
 }
 
 # Install a materialized agent's Python runtime dependencies
-# (AGENTS-DEPS-SPEC.md §3), symmetric with install_skill_deps above but into
+# (spec/AGENTS-DEPS-SPEC.md §3), symmetric with install_skill_deps above but into
 # ONE per-agent site: <workspace>/.python-site. The base image's constant
 # sitecustomize hook (§3.4) resolves this at runtime by walking up from the
 # tool cwd, so every pyproject.toml/requirements*.txt found anywhere under the
@@ -543,7 +543,7 @@ if [[ -n "$SOUL_FILE" ]]; then
 fi
 AVATAR=$(jq -r '.data.coordinator.identity.avatar // empty' <<<"$RESULT1")
 if [[ -n "$AVATAR" && ! "$AVATAR" =~ ^https?:// && ! "$AVATAR" =~ ^data: ]]; then
-  [[ -f "$ROOT_DIR/coordinator/$AVATAR" ]] || warn "coordinator.identity.avatar '$AVATAR' not found under $ROOT_DIR/coordinator/ — it will not resolve at runtime (see 'coordinator/' in AGENTS-PLUGINS.md §8.1)."
+  [[ -f "$ROOT_DIR/coordinator/$AVATAR" ]] || warn "coordinator.identity.avatar '$AVATAR' not found under $ROOT_DIR/coordinator/ — it will not resolve at runtime (see 'coordinator/' in spec/AGENTS-PLUGINS.md §8.1)."
 fi
 
 NEED_GIT=0
@@ -641,7 +641,7 @@ EFFECTIVE_AGENTS_JSON=$(jq -c '.data.effectiveAgents' <<<"$RESULT2")
 # Turn "silent skill failure at runtime because a token wasn't set" into a
 # pre-flight error. Names are declared in the package's openclaw.agent.json5
 # (or inline in the manifest); values live only in the deployment's .env
-# (AGENTS-PLUGINS.md §7.2). Runs after clones but before anything is copied or
+# (spec/AGENTS-PLUGINS.md §7.2). Runs after clones but before anything is copied or
 # the config is touched — consistent with "nothing was written".
 log "Validating declared environment variables against the deployment .env"
 ENV_NAMES=$(collect_env_names "$ROOT_DIR/.env" "$CONFIG_DIR/.env")
@@ -703,7 +703,7 @@ done
 if [[ ${#MISSING_HEARTBEAT_VARS[@]} -gt 0 ]]; then
   echo "Heartbeat destination variables are missing (or empty) in the deployment .env:" >&2
   printf '  - %s\n' "${MISSING_HEARTBEAT_VARS[@]}" >&2
-  fail "Set them in $ROOT_DIR/.env, then re-run. An unresolved heartbeat destination would otherwise silently degrade to target \"none\" (PLAN-proactive-agent-delivery.md §2/§4.4) — nothing was copied or written."
+  fail "Set them in $ROOT_DIR/.env, then re-run. An unresolved heartbeat destination would otherwise silently degrade to target \"none\" (spec/PLAN-proactive-agent-delivery.md §2/§4.4) — nothing was copied or written."
 fi
 
 # --- 4. mirror-copy workspaces, skip disabled skills, chown on Linux ----
@@ -754,7 +754,7 @@ for row in "${EFF_ROWS[@]}"; do
   install_python_deps "$id" "$dst" "$allow_scripts"
 done
 
-# --- 4b. OS/system dependency preflight (AGENTS-DEPS-SPEC.md §6.3) ---------
+# --- 4b. OS/system dependency preflight (spec/AGENTS-DEPS-SPEC.md §6.3) ---------
 # Validates declared/detected OS needs against the RUNNING image; never
 # builds one (validate-and-instruct — D1). On any miss, aborts before the
 # config patch below and prints the exact Dockerfile lines to append.
@@ -785,7 +785,7 @@ for row in "${EFF_ROWS[@]}"; do
   fi
 done
 
-# --- Playwright version policy: ONE version per box (AGENTS-DEPS-SPEC.md §6.2,
+# --- Playwright version policy: ONE version per box (spec/AGENTS-DEPS-SPEC.md §6.2,
 # §12). Multiple agents may use Playwright, but they must agree on the pinned
 # version: the browser build + OS libs are a single shared image layer, and
 # coexisting driver versions under one PLAYWRIGHT_BROWSERS_PATH is not yet
@@ -839,7 +839,7 @@ done
 for browser in "${!NEEDED_PW[@]}"; do
   # Presence check (a browser dir exists under PLAYWRIGHT_BROWSERS_PATH). The
   # pinned-version match is enforced separately above (the one-version-per-box
-  # policy + image-vs-required comparison, AGENTS-DEPS-SPEC.md §6.2/§12); this
+  # policy + image-vs-required comparison, spec/AGENTS-DEPS-SPEC.md §6.2/§12); this
   # loop only confirms the browser build itself is present.
   if ! docker compose run -T --rm --entrypoint sh openclaw-cli -c \
       "find \"\${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}\" -maxdepth 1 -iname '${browser}-*' 2>/dev/null | grep -q ." \
@@ -868,7 +868,7 @@ if [[ "$MISSING_OS" -eq 1 ]]; then
   echo >&2
   printf '%s' "$DOCKERFILE_SNIPPET" >&2
   echo >&2
-  fail "docker compose build && docker compose up -d openclaw-gateway, then re-run ./setup.sh --sync-agents. Nothing has been changed yet (validate-and-instruct, not auto-build — AGENTS-DEPS-SPEC.md §6.3)."
+  fail "docker compose build && docker compose up -d openclaw-gateway, then re-run ./setup.sh --sync-agents. Nothing has been changed yet (validate-and-instruct, not auto-build — spec/AGENTS-DEPS-SPEC.md §6.3)."
 fi
 
 # --- 5. assemble agents.list + sync-owned keys, diff, patch -------------

@@ -12,7 +12,7 @@
 #      VPS) into the coordinator's default workspace/, must end up 1000:1000
 #      after sync-agents.sh's end-of-§6 chown -- same root-writes-then-chown
 #      sequence as the per-agent tree, but for the deployment's own default
-#      workspace instead of agents/<id>/ (PLAN-coordinator-identity-and-direct-mode.md §A.2).
+#      workspace instead of agents/<id>/ (spec/PLAN-coordinator-identity-and-direct-mode.md §A.2).
 #
 # It does NOT exercise the full sync pipeline (manifest compile, gateway auth,
 # LLM verification) -- only the chown/ownership logic, which is the class of

@@ -1,8 +1,8 @@
-// Deployment manifest for `./setup.sh --sync-agents` — see AGENTS-PLUGINS.md
+// Deployment manifest for `./setup.sh --sync-agents` — see spec/AGENTS-PLUGINS.md
 // for the full contract. This is the single source of truth for
 // `agents.list` in openclaw.json: agents added by hand, outside this file,
 // are foreign to the sync and will make it abort (see "Foreign agents" in
-// AGENTS-PLUGINS.md §5.1).
+// spec/AGENTS-PLUGINS.md §5.1).
 //
 // The default entry below is the reference/demo package (a local path, not
 // git — so a fresh clone works offline). Replace or add to it with your own
@@ -29,7 +29,7 @@
     // Worked example — a real, pre-existing agent repo with no
     // openclaw.agent.json5 (Model B: declare its shape inline). Sallie is a
     // lead-intake specialist whose skills are TypeScript (installed in-image
-    // via npm ci — AGENTS-PLUGINS.md §7.1) and which needs HubSpot/Tavily
+    // via npm ci — spec/AGENTS-PLUGINS.md §7.1) and which needs HubSpot/Tavily
     // secrets from THIS deployment's .env (declared by name — §7.2). Uncomment
     // and pin a real ref (a tag or SHA, not a mutable branch) to plug her in:
     //
@@ -56,7 +56,7 @@
       } 
     },
 
-    // Virginia — the worked Python example (AGENTS-DEPS-SPEC.md). Her repo was
+    // Virginia — the worked Python example (spec/AGENTS-DEPS-SPEC.md). Her repo was
     // restructured for the pluggable-agent contract on the branch below
     // (workspace/ subdir + root openclaw.agent.json5). Ships NO pinned lock on
     // purpose: exercises the resolve-at-sync-time path (revised D2, §3.2). Her

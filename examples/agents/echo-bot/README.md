@@ -1,7 +1,7 @@
 # echo-bot
 
 The reference/demo agent package for this deployment's pluggable-agents format
-(see `AGENTS-PLUGINS.md` at the repo root). It doubles as:
+(see `spec/AGENTS-PLUGINS.md` at the repo root). It doubles as:
 
 - the format's living documentation — a minimal but complete example of
   `openclaw.agent.json5` + `workspace/AGENTS.md`;

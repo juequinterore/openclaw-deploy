@@ -1,9 +1,9 @@
-// Manifest-heavy logic for `scripts/sync-agents.sh` (AGENTS-PLUGINS.md).
+// Manifest-heavy logic for `scripts/sync-agents.sh` (spec/AGENTS-PLUGINS.md).
 //
 // Runs INSIDE the pinned OpenClaw image via `docker compose run --entrypoint
 // node openclaw-cli`, fed over stdin, so it can `require("json5")` from the
 // image's own node_modules without adding a host dependency (verified in
-// AGENTS-PLUGINS.md §4.1/§13). It never touches the filesystem: the caller
+// spec/AGENTS-PLUGINS.md §4.1/§13). It never touches the filesystem: the caller
 // (sync-agents.sh) reads every file this needs — the manifest text, staged
 // packages' openclaw.agent.json5, skill frontmatter names, the live
 // agents.list — and hands it all over as one JSON blob on a global `INPUT`
@@ -32,12 +32,12 @@ const PACKAGE_FIELDS = new Set([
 // `allowInstallScripts` is deploy-only on purpose: whether to run a third-party
 // package's npm lifecycle scripts at sync time is the deployer's security call,
 // not something the agent repo gets to request (§7.1). `allowSystemDeps` is the
-// same idea for root-level OS packages (AGENTS-DEPS-SPEC.md §6.1) — a package
+// same idea for root-level OS packages (spec/AGENTS-DEPS-SPEC.md §6.1) — a package
 // may *declare* `system.apt`, but it only takes effect when the deployer opts
 // in on this box.
 // `heartbeat` is deploy-only for the same reason as `allowInstallScripts`: an
 // agent package may want to speak proactively, but whether it may — and into
-// which destination — is the deployer's call (PLAN-proactive-agent-delivery.md
+// which destination — is the deployer's call (spec/PLAN-proactive-agent-delivery.md
 // §4.1). Kept out of PACKAGE_FIELDS so an agent repo can't provision its own
 // outbound broadcast.
 const MANIFEST_ONLY_FIELDS = new Set([
@@ -77,7 +77,7 @@ const IDENTITY_FIELDS = new Set(["name", "theme", "emoji", "avatar"]);
 const COORDINATOR_SOUL_FIELDS = new Set(["role", "tone", "principles", "boundaries", "file"]);
 const COORDINATOR_MODES = new Set(["auto", "always", "never"]);
 const ENV_FIELDS = new Set(["required", "optional"]);
-// OS-level deps a package requests (AGENTS-DEPS-SPEC.md §6.1): apt package
+// OS-level deps a package requests (spec/AGENTS-DEPS-SPEC.md §6.1): apt package
 // names, and an optional explicit Playwright browser set (else auto-derived
 // from detected Python deps — §6.2).
 const SYSTEM_FIELDS = new Set(["apt", "playwrightBrowsers"]);
@@ -109,7 +109,7 @@ const COORDINATOR_DEFAULTS = {
   mode: "auto",
 };
 
-// House heartbeat policy (PLAN-proactive-agent-delivery.md §4.6) — constants,
+// House heartbeat policy (spec/PLAN-proactive-agent-delivery.md §4.6) — constants,
 // not manifest input: `directPolicy: "block"` clears the `doctor` security
 // finding and stops any agent DMing a person by accident; `activeHours`
 // stops anything waking someone at 03:00. Applied to every emitted per-agent
@@ -330,7 +330,7 @@ function normalizeEnv(env, label, errors) {
   return out;
 }
 
-// Validate and normalize a `system` declaration (AGENTS-DEPS-SPEC.md §6.1) to
+// Validate and normalize a `system` declaration (spec/AGENTS-DEPS-SPEC.md §6.1) to
 // {apt?, playwrightBrowsers?} — only the keys actually given are present, so a
 // caller can tell "not requested" (key absent) apart from "explicitly empty"
 // (key present as `[]`, e.g. to opt a package out of Playwright
@@ -356,7 +356,7 @@ function normalizeSystem(system, label, errors) {
 }
 
 // Validate and normalize a manifest-only `heartbeat` block
-// (PLAN-proactive-agent-delivery.md §3/§4.1/§4.3). Deploy-only — callers must
+// (spec/PLAN-proactive-agent-delivery.md §3/§4.1/§4.3). Deploy-only — callers must
 // never accept this from a package's own openclaw.agent.json5 (enforced by
 // keeping it out of PACKAGE_FIELDS, checked separately in lintPostfetch).
 // `to`/`target`/`accountId`/`session`/`prompt` are passed through verbatim,
@@ -438,7 +438,7 @@ function normalizeHeartbeat(heartbeat, label, errors, warnings) {
   // `every` with no `target` never resolves ("none", §2), and `to` alone
   // (no `target`) is inert (targets-CEmdA82a.js:33-40's rawTarget branch).
   if (out.every !== undefined && out.target === undefined) {
-    warnings.push(`${label}.heartbeat: 'every' is set but 'target' is not — the heartbeat will resolve to target "none" and silently drop every reply (PLAN-proactive-agent-delivery.md §2). Set 'target'.`);
+    warnings.push(`${label}.heartbeat: 'every' is set but 'target' is not — the heartbeat will resolve to target "none" and silently drop every reply (spec/PLAN-proactive-agent-delivery.md §2). Set 'target'.`);
   }
   if (out.to !== undefined && out.target === undefined) {
     warnings.push(`${label}.heartbeat: 'to' is set but 'target' is not — 'to' alone never resolves a destination. Set 'target'.`);
@@ -471,7 +471,7 @@ function dedupeSlugs(entries) {
 
 // Best-effort only: we can't know a ref's true kind without contacting the
 // remote. Anything that isn't clearly a SHA or a version-ish tag is flagged
-// as "looks like a branch" per AGENTS-PLUGINS.md §4.2 (warning, not an error).
+// as "looks like a branch" per spec/AGENTS-PLUGINS.md §4.2 (warning, not an error).
 function looksLikeBranch(ref) {
   if (/^[0-9a-f]{7,40}$/i.test(ref)) return false; // SHA (or short SHA)
   if (/^v?\d+(\.\d+){0,3}([.-].*)?$/i.test(ref)) return false; // v1.2.0, 1.2.3, 2026.6.11
@@ -734,7 +734,7 @@ function lintPostfetch(input) {
 
     // Effective config = package request, overridden per top-level field by
     // the manifest entry (shallow — nested objects like `tools`/`identity`
-    // replace wholesale, they are not deep-merged; see AGENTS-PLUGINS.md §4).
+    // replace wholesale, they are not deep-merged; see spec/AGENTS-PLUGINS.md §4).
     const ov = a.overrides;
     const effective = {
       id: a.explicitId || packageConfig.id,
@@ -754,7 +754,7 @@ function lintPostfetch(input) {
       ? ov.envNormalized
       : normalizeEnv(packageConfig.env, `${label} openclaw.agent.json5`, errors);
 
-    // Effective system (AGENTS-DEPS-SPEC.md §6.1): same override-wholesale
+    // Effective system (spec/AGENTS-DEPS-SPEC.md §6.1): same override-wholesale
     // pattern as env — a manifest `system` (even `{}`) replaces the package's
     // request; otherwise use the package's own block (validated here, now
     // that packageConfig has been parsed).
@@ -1044,7 +1044,7 @@ function assemble(input) {
   // coordinator, isn't in the list we're about to write, AND its workspace
   // doesn't already match the path convention a sync would generate for that
   // id. That last clause is what lets "delete an entry from the manifest,
-  // re-sync" drop it cleanly without --prune (AGENTS-PLUGINS.md §5.1 promises
+  // re-sync" drop it cleanly without --prune (spec/AGENTS-PLUGINS.md §5.1 promises
   // this is idempotent/residue-free) — a workspace at the sync-owned path is
   // strong evidence a *previous* sync put it there, not a human. In direct
   // mode a leftover coordinator.id entry from a PREVIOUS coordinator-mode sync

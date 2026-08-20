@@ -34,7 +34,7 @@ for arg in "$@"; do
       echo "      See \"Single point of contact\" in DEPLOYMENT.md." >&2
       ;;
     -h|--help)
-      printf 'Usage: ./setup.sh [--sync-agents [--prune]]\n\n  --sync-agents  After the base setup, sync the agents declared in\n                 agents.manifest.json5 into the running gateway, behind a\n                 coordinator (sessions_spawn + requester-bound completion).\n                 Idempotent. See AGENTS-PLUGINS.md and "Single point of\n                 contact" in DEPLOYMENT.md.\n  --prune        With --sync-agents: confirm removal of agents.list entries\n                 that are neither the coordinator nor produced by the\n                 manifest (otherwise the sync aborts and lists them).\n  --agents       Deprecated alias for --sync-agents.\n'
+      printf 'Usage: ./setup.sh [--sync-agents [--prune]]\n\n  --sync-agents  After the base setup, sync the agents declared in\n                 agents.manifest.json5 into the running gateway, behind a\n                 coordinator (sessions_spawn + requester-bound completion).\n                 Idempotent. See spec/AGENTS-PLUGINS.md and "Single point of\n                 contact" in DEPLOYMENT.md.\n  --prune        With --sync-agents: confirm removal of agents.list entries\n                 that are neither the coordinator nor produced by the\n                 manifest (otherwise the sync aborts and lists them).\n  --agents       Deprecated alias for --sync-agents.\n'
       exit 0 ;;
     *) fail "Unknown argument: $arg (try --help)" ;;
   esac
@@ -254,7 +254,7 @@ sleep 5
 # --- 8. Verify end to end --------------------------------------------------
 # Resolve the actual default/first agent id rather than hardcoding "main": a
 # re-run of this script against an already-synced deployment can find "main"
-# genuinely absent from agents.list — direct mode (AGENTS-PLUGINS.md §8.1)
+# genuinely absent from agents.list — direct mode (spec/AGENTS-PLUGINS.md §8.1)
 # drops the coordinator entirely when exactly one specialist is enabled, so a
 # single-agent deployment's agents.list[0] is that specialist, not "main".
 # Falls back to "main" only when agents.list is still empty (the fresh-onboard

@@ -7,7 +7,7 @@ why these live here instead).
 
 Nothing in this directory is required. With it empty, the coordinator gets the
 built-in default persona from `coordinator.soul` / `coordinator.identity`
-defaults in `agents.manifest.json5` (see AGENTS-PLUGINS.md §8).
+defaults in `agents.manifest.json5` (see spec/AGENTS-PLUGINS.md §8).
 
 ## What can go here
 

@@ -1,4 +1,4 @@
-// Unit tests for scripts/lib/manifest-compiler.js (AGENTS-DEPS-SPEC.md §11
+// Unit tests for scripts/lib/manifest-compiler.js (spec/AGENTS-DEPS-SPEC.md §11
 // checklist: "Compiler unit tests (pure INPUT→output)"). Run via
 // scripts/test-compiler.sh, which concatenates manifest-compiler.js with this
 // file and pipes the result to the pinned image's `node` — the same trick
@@ -879,7 +879,7 @@ test("B23: coordinator-mode regression — tool set/subagent timeout/send-unlock
 });
 
 // =====================================================================
-// heartbeat — PLAN-proactive-agent-delivery.md
+// heartbeat — spec/PLAN-proactive-agent-delivery.md
 // =====================================================================
 
 test("heartbeat: accepted on a manifest entry (no error)", () => {

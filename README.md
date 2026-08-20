@@ -42,7 +42,7 @@ worked examples in `agents.manifest.json5` showing what a real, richer
 specialist entry looks like — uncomment and pin a real ref to enable them.
 
 **With exactly one agent enabled, direct mode drops the coordinator entirely**
-(`coordinator.mode: "auto"`, the default — see `AGENTS-PLUGINS.md` §8.1):
+(`coordinator.mode: "auto"`, the default — see `spec/AGENTS-PLUGINS.md` §8.1):
 
 ```
                     ┌─────────────┐
@@ -161,8 +161,8 @@ docker compose up -d openclaw-gateway
 | `.env` / `.env.example` | Deployment config + secrets (gitignored). See "Configuration" below. |
 | `.openclaw-data/` | All runtime state: gateway config, session stores, specialist workspaces. Gitignored, project-local — the whole deployment is portable by copying `.env` + this directory. |
 | `DEPLOYMENT.md` | Full operational guide: manual setup steps, day-to-day commands, VPS deployment, Slack wiring, troubleshooting. |
-| `AGENTS-PLUGINS.md` | The full contract for what a pluggable agent package must look like, and how the sync assembles/validates everything. Read this before writing a new agent. |
-| `AGENTS-DEPS-SPEC.md` | Python/OS-level dependency handling for agents that need more than Node — npm-only agents (like echo-bot) don't need this. |
+| `spec/AGENTS-PLUGINS.md` | The full contract for what a pluggable agent package must look like, and how the sync assembles/validates everything. Read this before writing a new agent. |
+| `spec/AGENTS-DEPS-SPEC.md` | Python/OS-level dependency handling for agents that need more than Node — npm-only agents (like echo-bot) don't need this. |
 
 ## Configuration
 
@@ -236,8 +236,8 @@ agent plugged in this way.
 
 Full contract — id/ref rules, capability subtraction (`disableSkills`,
 `denyTools`), the foreign-agent-abort/`--prune` safety net, materialization
-details — is in **AGENTS-PLUGINS.md**. If your agent has Python or OS-level
-dependencies, also read **AGENTS-DEPS-SPEC.md**.
+details — is in **spec/AGENTS-PLUGINS.md**. If your agent has Python or OS-level
+dependencies, also read **spec/AGENTS-DEPS-SPEC.md**.
 
 ## Known limitations
 

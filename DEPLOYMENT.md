@@ -28,13 +28,13 @@ pyhook/sitecustomize.py     # per-agent Python import hook baked into that image
 .gitignore                  # excludes .env, .openclaw-data/, and .agents-src/
 setup.sh                    # automates "First-time setup" below; safe to re-run
 agents.manifest.json5        # declares pluggable agents for `setup.sh --sync-agents`
-scripts/sync-agents.sh       # implements --sync-agents (see AGENTS-PLUGINS.md)
+scripts/sync-agents.sh       # implements --sync-agents (see spec/AGENTS-PLUGINS.md)
 scripts/lib/manifest-compiler.js # its manifest/JSON5 logic, run inside the pinned image
 scripts/lib/manifest-compiler.test.js # unit tests for the compiler's pure functions
 scripts/test-compiler.sh     # runs the above inside the pinned image
 examples/agents/echo-bot     # reference agent package + the manifest's offline demo
-AGENTS-PLUGINS.md            # pluggable-agents format contract
-AGENTS-DEPS-SPEC.md          # Python/OS-level agent dependency extraction (extends AGENTS-PLUGINS.md §7)
+spec/AGENTS-PLUGINS.md            # pluggable-agents format contract
+spec/AGENTS-DEPS-SPEC.md          # Python/OS-level agent dependency extraction (extends spec/AGENTS-PLUGINS.md §7)
 DEPLOYMENT.md                # this file
 ```
 
@@ -743,7 +743,7 @@ root) and wired in by re-running setup with the flag:
 ```
 
 This is the **pluggable agents** mechanism — full contract in
-`AGENTS-PLUGINS.md`. In short: each manifest entry points at an agent
+`spec/AGENTS-PLUGINS.md`. In short: each manifest entry points at an agent
 *package* (a git repo pinned to a ref, or a local path for the dev loop),
 `--sync-agents` fetches it, materializes its `workspace/` into this
 deployment, and **regenerates the entire `agents.list`** (plus the enabling
@@ -860,11 +860,11 @@ The sync-owned enabling keys, verified against `openclaw config schema`:
 - **`$WORKSPACE_DIR/SOUL.md` and `/IDENTITY.md`** — regenerated alongside
   `AGENTS.md` from `coordinator.soul`/`coordinator.identity` (a built-in
   default router soul when `coordinator.soul` is omitted). See
-  `AGENTS-PLUGINS.md` §8 for the exact rendering rules.
+  `spec/AGENTS-PLUGINS.md` §8 for the exact rendering rules.
 
 Routing is **prompt-driven**: the coordinator's `AGENTS.md` is **generated**
 from the manifest (routing table row per agent, from its `role`/`routeHint`) —
-see `AGENTS-PLUGINS.md` §8. It's overwritten on every sync; to change routing,
+see `spec/AGENTS-PLUGINS.md` §8. It's overwritten on every sync; to change routing,
 edit the manifest and re-sync, don't hand-edit the file.
 
 **Foreign agents:** if `agents.list` currently contains an entry that's
@@ -920,7 +920,7 @@ direct mode** with no further action needed. Before that happens:
   `coordinator: { mode: "always" }` in the manifest to keep the coordinator
   present regardless of agent count, and switch to `"auto"` (or remove the
   override) once you've validated it.
-- See `AGENTS-PLUGINS.md` §8.1 for the full mode matrix and what else direct
+- See `spec/AGENTS-PLUGINS.md` §8.1 for the full mode matrix and what else direct
   mode drops (relay tools, A2A, dispatch/thinking metadata).
 
 ### How the round-trip works
@@ -985,7 +985,7 @@ Two ways to validate:
 
 ### Adding real specialists
 
-Add an entry to `agents.manifest.json5` and re-sync — see `AGENTS-PLUGINS.md`
+Add an entry to `agents.manifest.json5` and re-sync — see `spec/AGENTS-PLUGINS.md`
 for the full package contract (a git repo with `openclaw.agent.json5` +
 `workspace/AGENTS.md`) and every field a manifest entry accepts.
 
@@ -1065,7 +1065,7 @@ Two things that are easy to get wrong:
 `directPolicy`/`activeHours` default to a safe house policy (block DMs, no
 overnight wakeups) unless the agent's own block overrides them. Full field
 reference and how this interacts with direct vs. coordinator mode:
-`AGENTS-PLUGINS.md` §8.2. What the agent's own prompt needs to do to use this
+`spec/AGENTS-PLUGINS.md` §8.2. What the agent's own prompt needs to do to use this
 (reply `HEARTBEAT_OK` or return its finding verbatim): `NEW-AGENT-GUIDE.md`
 §3.6 — that part lives in the agent's own repo, not here.
 
@@ -1073,8 +1073,8 @@ reference and how this interacts with direct vs. coordinator mode:
 
 A plugged-in agent may ship Python code (`pyproject.toml`/`requirements*.txt`)
 alongside or instead of npm skills — auto-extracted the same way, symmetric
-with npm (full design + live verification: `AGENTS-DEPS-SPEC.md`; contract
-summary: `AGENTS-PLUGINS.md` §7.3/§7.4).
+with npm (full design + live verification: `spec/AGENTS-DEPS-SPEC.md`; contract
+summary: `spec/AGENTS-PLUGINS.md` §7.3/§7.4).
 
 **Only matters if an agent you plug in actually has Python deps.** The stock
 image has no `pip`, so nothing below is needed for an npm-only (or
@@ -1090,7 +1090,7 @@ dependency-free) agent like `echo-bot`.
    docker compose up -d openclaw-gateway
    ```
    This builds the committed `Dockerfile` (pip + `python-is-python3` + the
-   per-agent `pyhook/sitecustomize.py` import hook — see `AGENTS-DEPS-SPEC.md`
+   per-agent `pyhook/sitecustomize.py` import hook — see `spec/AGENTS-DEPS-SPEC.md`
    §3.4/§5), FROM the same pinned upstream version this repo already tracks —
    both derive from the single `OPENCLAW_VERSION` in `.env`, so there's
    nothing to keep in sync by hand when you bump versions (see "Updating the
@@ -1102,7 +1102,7 @@ dependency-free) agent like `echo-bot`.
    `pyproject.toml` with version ranges (or an unpinned `requirements.txt`) now
    syncs anyway — the sync resolves its declared deps and **warns** that the
    install isn't byte-reproducible across hosts/time, rather than failing.
-   (npm still requires its `package-lock.json`; see `AGENTS-DEPS-SPEC.md` §3.2
+   (npm still requires its `package-lock.json`; see `spec/AGENTS-DEPS-SPEC.md` §3.2
    for why Python differs.)
 3. **Sync as usual** (`./setup.sh --sync-agents`) — it installs each agent's
    deps into its own `<workspace>/.python-site` (never a shared/merged
@@ -1134,7 +1134,7 @@ cover Slack).
 These solve two *different* problems, even though both end with "no
 coordinator in the loop" for some traffic:
 
-- **Direct mode** (`coordinator.mode`, `AGENTS-PLUGINS.md` §8.1) applies when
+- **Direct mode** (`coordinator.mode`, `spec/AGENTS-PLUGINS.md` §8.1) applies when
   there is genuinely **one agent on the whole box**. That agent becomes
   `agents.list[0]` with `default: true` and talks to users directly —
   surface-agnostic (works the same on Slack, Discord, anywhere). Pick this
@@ -1182,7 +1182,7 @@ See `docs.openclaw.ai/tools/subagents`.
 - **Capability subtraction:** plugging in an agent built for a bigger
   environment? Use the manifest's `disableSkills`/`denyTools` to narrow it for
   this box rather than editing the package — see "Capability subtraction" in
-  `AGENTS-PLUGINS.md` §7.
+  `spec/AGENTS-PLUGINS.md` §7.
 - **Identity drives real behavior, not just cosmetics:** `coordinator.identity.name`
   and `.emoji` set the coordinator's `mentionPatterns`/`ackReaction` — changing
   them changes how users address the bot in a `requireMention` room and
