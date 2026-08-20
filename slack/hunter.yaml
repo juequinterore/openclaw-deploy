@@ -1,0 +1,213 @@
+# Slack app manifest for the Hunter deployment's GATEWAY app.
+#
+# This is the app backing SLACK_BOT_TOKEN + SLACK_APP_TOKEN in .env — the
+# conversational surface users talk to. Replaces the deployment's current
+# generic Slack app with one branded as Hunter.
+#
+# NOT to be confused with HUNTER_SLACK_BOT_TOKEN, which is a *separate*,
+# optional credential used only by workspace/skills/prospector/lib/slack.js for
+# proactive posting (admin DM + intel channel). That library calls exactly three
+# methods — chat.postMessage, files.getUploadURLExternal, files.completeUpload —
+# and reads nothing. If you ever provision a second app for it, it needs only
+# chat:write + files:write and no events. The read scopes below exist for the
+# GATEWAY, which is what consumes events and reads messages.
+#
+# Per DEPLOYMENT.md, each deployment gets its own Slack app (own bot + app
+# token, no shared routing).
+#
+# Hunter is currently the only enabled agent, so coordinator.mode "auto" puts
+# this deployment in DIRECT MODE: Hunter itself answers DMs and mentions here,
+# with no coordinator in front. Enabling a second agent flips this to
+# coordinator mode — the bot's mention pattern and ack-reaction then come from
+# coordinator.identity instead (DEPLOYMENT.md §"Coordinator has no name/avatar").
+#
+# INSTALL / UPDATE
+#   New app:  api.slack.com/apps -> Create New App -> From an app manifest.
+#   Existing: App Settings -> "..." menu -> edit in YAML.
+#   Then **Reinstall to Workspace** (OAuth & Permissions) — required after ANY
+#   scope/feature change, and it ROTATES the bot token. Update both tokens:
+#     docker compose run --rm openclaw-cli channels add --channel slack \
+#       --bot-token "xoxb-..." --app-token "xapp-..."
+#   ...then restart the gateway so it re-reads config.
+#
+# SECURITY NOTE (DEPLOYMENT.md:530) — anyone in the workspace who can DM or
+# mention this bot shares the same delegated tool authority. Hunter runs with a
+# "coding" tool profile (Bash/Read/Write/Edit). Consider mention-gating or
+# allowlisting rather than treating workspace membership as the trust boundary.
+
+display_information:
+  name: Hunter - OC
+  description: Hunter helps SDR find contacts to fill HubSpot
+  background_color: "#292826"
+
+features:
+  app_home:
+    home_tab_enabled: false
+    # The DM surface. Keep read_only false, or the compose box shows
+    # "Sending messages to this app has been turned off." Slack's UI calls this
+    # "Allow users to send Slash commands and messages from the messages tab"
+    # under App Home — easy to miss, and some UI paths don't reflect it live.
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+
+  bot_user:
+    display_name: OpenClaw-Sales
+    always_online: false
+
+  slash_commands:
+    # Requires the `commands` scope (present below). With socket_mode_enabled
+    # true, no url: field is needed — Slack delivers the invocation over the
+    # socket. Verify the gateway image actually handles a slash-command payload:
+    # unlike app_mention/message.im, this is a distinct payload type, and an
+    # unhandled /openclaw fails visibly in-channel ("dispatch_failed") rather
+    # than degrading quietly. If it isn't handled, drop this block and the
+    # `commands` scope — DM and @mention already cover the same ground.
+    - command: /openclaw
+      description: Send a message to OpenClaw
+      should_escape: false
+
+  # --- Assistant surface: VERIFY BEFORE KEEPING ------------------------------
+  # A genuinely different integration surface, not branding: this makes Slack
+  # send assistant_thread_started / assistant_thread_context_changed and expect
+  # replies via the Assistant API (assistant.threads.setStatus,
+  # setSuggestedPrompts). Both events ARE now subscribed in bot_events below,
+  # which is what Slack's manifest warning asked for — but subscribing only
+  # guarantees DELIVERY, not that the gateway answers. No support is documented
+  # in DEPLOYMENT.md or AGENTS-PLUGINS.md, and this repo's template says the
+  # openclaw image does not confirm it. Symptom if unsupported: "New chat" opens
+  # a panel that sits there unacknowledged, reading as a hung bot. See the
+  # verification steps on those events below and TEST THIS EXPLICITLY.
+  #
+  # Also: Slack is DEPRECATING assistant_view in favor of agent_view (rename the
+  # block and assistant_description -> agent_description, and replace the
+  # assistant_thread_* handlers with app_home_opened checking
+  # event.tab === "messages").
+  #
+  # Kept here because it was in your original and may already be working for
+  # you — but test the "New chat" button explicitly. If it doesn't respond,
+  # comment out this block AND `assistant:write`; plain DM + @mention is the
+  # supported path and loses nothing.
+  assistant_view:
+    assistant_description: Hunter is your go-to Assistant for SDR related tasks. He'll fill research and find the  contacts you need for filling HubSpot with quality data
+    suggested_prompts: []
+
+oauth_config:
+  scopes:
+    bot:
+      # --- Core messaging ---------------------------------------------------
+      - chat:write          # every reply the gateway sends
+      - app_mentions:read   # @mention delivery
+      - users:read          # resolve author IDs to names/display names
+      - commands            # required by the /openclaw slash command above
+
+      # --- DMs --------------------------------------------------------------
+      - im:history
+      - im:read
+      - im:write            # open a DM to post into proactively
+
+      # --- Channels ---------------------------------------------------------
+      - channels:history    # read messages in public channels it's a member of
+      - channels:read       # channel metadata / discovery
+      - groups:history      # private channels
+      - mpim:history        # group DMs
+
+      # --- Files ------------------------------------------------------------
+      # Two-way and both genuinely used: files:write is how MEDIA: lines get
+      # attached (Hunter's report.md + hubspot_import.csv land in Slack through
+      # this), files:read is how a user-uploaded CSV becomes pipeline input.
+      - files:read
+      - files:write
+
+      # --- Reactions --------------------------------------------------------
+      # reactions:write is LOAD-BEARING, not cosmetic: the gateway posts an
+      # ack-reaction (identity.emoji — 🎯 for Hunter) on inbound messages it
+      # accepts (DEPLOYMENT.md:859). Without it, users get no acknowledgement
+      # that a long pipeline run has started — and a full company run is ~30
+      # minutes of silence.
+      - reactions:read
+      - reactions:write
+
+      # --- Pins / emoji -----------------------------------------------------
+      - pins:read
+      - pins:write
+      - emoji:read          # resolve custom workspace emoji
+
+      # --- Assistant surface (pairs with features.assistant_view) -----------
+      # Drop this together with the assistant_view block if that surface turns
+      # out to be unsupported — see the note above.
+      - assistant:write
+
+      # Intentionally ABSENT — add only with intent:
+      # - channels:join       # let the bot add itself to channels; a human
+      #                       # /invite is currently the containment boundary,
+      #                       # which matters given the tool authority note above
+      # - chat:write.public   # post to channels it was never invited to
+      # - groups:write        # create/archive/rename private channels
+      # - mpim:write          # create/manage group DMs
+
+  pkce_enabled: false
+
+settings:
+  event_subscriptions:
+    # Every entry here is paired with the scope that authorizes it — an event
+    # without its scope is delivered but unreadable.
+    bot_events:
+      - app_mention         # app_mentions:read
+      - message.im          # im:history
+      - message.channels    # channels:history
+      - message.groups      # groups:history
+      - message.mpim        # mpim:history
+      - reaction_added      # reactions:read
+      - reaction_removed
+      - member_joined_channel
+      - member_left_channel
+      - channel_rename
+      - pin_added           # pins:read
+      - pin_removed
+
+      # --- Assistant surface (assistant:write + features.assistant_view) ----
+      # Added to clear Slack's manifest warning ("Assistant View should use
+      # assistant_thread_started bot event subscription"). Slack names only the
+      # first, but both belong together: _started fires when the user opens a
+      # new assistant thread, _context_changed when they switch channels while
+      # the panel is open. Subscribing to _started alone yields a thread whose
+      # context silently goes stale.
+      #
+      # THESE EVENTS ARE NOW BEING DELIVERED. That is a real behavior change,
+      # not a lint fix: the gateway must answer them via the Assistant API
+      # (assistant.threads.setStatus / setSuggestedPrompts). No support for this
+      # is documented anywhere in DEPLOYMENT.md or AGENTS-PLUGINS.md, and this
+      # repo's own template says the openclaw image does not confirm it.
+      #
+      # HOW TO TELL IF IT WORKS — click "New chat" in the Hunter panel:
+      #   Working  -> the bot acknowledges (typing/status indicator, or a reply).
+      #   Broken   -> the panel opens and nothing ever happens. Confirm with
+      #               `docker compose logs -f` while clicking: an unhandled
+      #               assistant_thread_started usually shows up as an unknown or
+      #               dropped event type.
+      # If broken, the fix is to remove these two events, the assistant_view
+      # block, and the assistant:write scope — DM and @mention are unaffected.
+      - assistant_thread_started
+      - assistant_thread_context_changed
+
+  # True in your original. Needed for the slash command's socket delivery and
+  # for any Block Kit UI. Harmless if the gateway ignores block_actions, so
+  # left enabled — but it is only doing real work if something handles those
+  # payloads.
+  interactivity:
+    is_enabled: true
+
+  org_deploy_enabled: false
+
+  # LOAD-BEARING. The gateway dials OUT to Slack, so the VPS never needs an
+  # inbound port or public endpoint (DEPLOYMENT.md's no-inbound-access
+  # topology), and no slash-command Request URL is required. Matches
+  # `config set channels.slack.mode socket` (DEPLOYMENT.md:505). Do not disable
+  # without deliberately moving off that topology.
+  socket_mode_enabled: true
+
+  # Leave false: rotation expires the bot token on a schedule and the gateway
+  # has no refresh handling — it would go silently deaf.
+  token_rotation_enabled: false
+
+  is_mcp_enabled: false
