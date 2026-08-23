@@ -442,9 +442,9 @@ if grep -qE '^SLACK_BOT_TOKEN=.+' .env; then
         # resolved through conversations.members, which needs channels:read for
         # public rooms and groups:read for private ones, and the docs are
         # explicit that a failed member lookup DROPS the bot message. The
-        # allowlist needs no lookup at all, so it cannot fail that way — and it
-        # names exactly one bot instead of trusting whoever happens to be in the
-        # room.
+        # allowlist needs no lookup at all, so it works even in a private
+        # channel with no groups:read (verified live 2026-08-23) — and it names
+        # exactly one bot instead of trusting whoever is in the room.
         if [[ -n "$PROBER_BOT_USER_ID" ]]; then
           log "Allowlisting the prober bot ${PROBER_BOT_USER_ID} in ${PROBE_ID} (required — allowBots alone drops bot messages)"
           docker compose run --rm --no-deps openclaw-cli config set --json "channels.slack.channels.${PROBE_ID}.users" "[\"${PROBER_BOT_USER_ID}\"]" \

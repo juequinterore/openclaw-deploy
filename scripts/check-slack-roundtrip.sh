@@ -234,12 +234,17 @@ else
   # Two setup mistakes look exactly like a real outage from out here, so name
   # both on every DOWN rather than letting a misconfiguration be investigated
   # as an agent failure.
-  log "  If this is the FIRST run, check both of these before assuming an outage:"
+  log "  If this is the FIRST run, all three of these are required — check each:"
   log "    1. the probe channel is bound for inbound:"
-  log "         docker compose run --rm --no-deps openclaw-cli config set channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.enabled true"
-  log "         docker compose restart openclaw-gateway"
-  log "    2. the PROBER bot is invited to the probe channel (it posts there; the"
-  log "       agent's bot must be in the channel too, to receive the mention)"
+  log "         config set channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.enabled true"
+  log "    2. bot-authored messages are accepted there, AND the prober is"
+  log "       allowlisted (allowBots alone is not enough — the sending bot must"
+  log "       be in the room's users list):"
+  log "         config set channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.allowBots true"
+  log "         config set --json channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.users '[\"<prober U…>\"]'"
+  log "    3. both bots are invited to the channel — the prober to post, the"
+  log "       agent to receive the mention"
+  log "  Then restart the gateway (a hot reload is not always enough): docker compose restart openclaw-gateway"
 fi
 
 if [[ "$TEST_MODE" -eq 1 ]]; then

@@ -575,35 +575,10 @@ docker compose run --rm --no-deps openclaw-cli \
 The allowlist is preferred over owner-presence because owner presence is checked
 through `conversations.members`, which needs `channels:read` for public rooms and
 `groups:read` for private ones — and per the docs a **failed member lookup drops
-the bot message**. The allowlist needs no lookup, so it cannot fail that way, and
-it names exactly one bot rather than trusting whoever is in the room.
-
-### Private channels need `groups:read`, or mentions are dropped
-
-`groups:read` is load-bearing for private channels, not just for metadata
-lookups. The gateway resolves the channel (`conversations.info`) before routing
-an inbound event, and in a private channel that call needs `groups:read`.
-Without it the resolve fails and the mention is received but never dispatched:
-
-```
-[slack] channel resolve failed; using config entries. … missing_scope; needed: groups:read
-[slack] Inbound app_mention slack:T…:channel:C0BSWB0A5TJ:user:U… -> bot:U… (channel, 100 chars)
-```
-
-…and then no `cli exec`, no reply, no error. The bot still answers in sessions
-that were already resolved, so it looks alive while every new private-channel
-mention disappears. Diagnosed live 2026-08-23.
-
-Add `groups:read` to the **agent's** app under OAuth & Permissions, then
-**Reinstall to Workspace** — which rotates the bot token, so update
-`SLACK_BOT_TOKEN` in `.env` and recreate the gateway (a plain `restart` does not
-re-read `.env`):
-
-```bash
-docker compose up -d --force-recreate openclaw-gateway
-```
-
-Public channels resolve with `channels:read` and are unaffected.
+the bot message**. The allowlist needs no lookup, so it works without
+`groups:read` (verified live: the probe passes in a private channel with that
+scope absent) and it names exactly one bot rather than trusting whoever is in the
+room.
 
 ### Channels must be bound explicitly, or they're silently dead
 

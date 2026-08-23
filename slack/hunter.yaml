@@ -109,16 +109,14 @@ oauth_config:
       - channels:history    # read messages in public channels it's a member of
       - channels:read       # channel metadata / discovery
       - groups:history      # private channels
-      # LOAD-BEARING for private channels, not just metadata. The gateway
-      # resolves the channel (conversations.info) before routing an inbound
-      # event; in a private channel that needs groups:read. Without it the
-      # resolve fails with `missing_scope`, the gateway logs
-      # "channel resolve failed; using config entries", and the app_mention is
-      # received but never dispatched — no cli exec, no reply, no error. The
-      # bot looks alive (it answers in already-resolved sessions) while every
-      # new private-channel mention is silently dropped. Diagnosed live
-      # 2026-08-23 in C0BSWB0A5TJ.
-      - groups:read         # private-channel resolution — see above
+      # groups:read is NOT required for the agent to answer in a private
+      # channel. Its absence makes the gateway log "channel resolve failed;
+      # using config entries … needed: groups:read", but that is non-fatal —
+      # it falls back to config and routing proceeds. Verified live
+      # 2026-08-23: mentions dispatched normally, and the bot round-trip
+      # monitor passed, with this scope absent. Add it only if you want
+      # conversations.info/members to work for private channels (e.g. to use
+      # channels.slack.allowFrom owner-presence instead of a users allowlist).
       - mpim:history        # group DMs
 
       # --- Files ------------------------------------------------------------
