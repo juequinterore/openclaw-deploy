@@ -460,24 +460,38 @@ if command -v crontab >/dev/null 2>&1; then
   elif grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env; then
     RT_CMD="cd '$SCRIPT_DIR' && ./scripts/check-slack-roundtrip.sh >> '$SCRIPT_DIR/.openclaw-data/slack-roundtrip.log' 2>&1"
     RT_LINE="17 * * * * $RT_CMD"
-    if crontab -l 2>/dev/null | grep -qF "$RT_CMD"; then
-      log "Slack round-trip monitor already in crontab, skipping"
-    else
-      # VERIFY BEFORE INSTALLING. Unlike the login monitor — whose --test only
-      # posts a message — this probe's failure mode is an hourly false-outage
-      # alert. Installing first and verifying after (the original order) left a
-      # cron entry that would page the operator at :17 about an outage that was
-      # really just an unbound probe channel. Observed on the first live run.
-      log "Verifying the Slack round-trip monitor before installing it (posts a probe and waits for a reply — this can take a minute)"
-      if "$SCRIPT_DIR/scripts/check-slack-roundtrip.sh" --test; then
-        log "Round-trip probe verified — installing hourly monitor in crontab"
-        { crontab -l 2>/dev/null || true; echo "$RT_LINE"; } | crontab -
-        log "Slack round-trip monitor installed."
+    # VERIFY UNCONDITIONALLY, then install only if the cron entry is missing.
+    #
+    # Verification must NOT be nested in the "cron absent" branch: an existing
+    # entry then skips the probe too, so a re-run silently proves nothing —
+    # which is exactly what happens on the second and every later run, i.e. for
+    # every deployment that already has the monitor. Re-running setup.sh should
+    # always re-prove the monitor works.
+    #
+    # It also runs before the install because this probe's failure mode is an
+    # hourly false-outage alert (the login monitor's --test merely posts a
+    # message). Installing first and verifying after left a cron entry that
+    # would page the operator at :17 about an unbound probe channel. Both
+    # orderings were observed live.
+    log "Verifying the Slack round-trip monitor (posts a probe and waits for a reply — this can take a minute)"
+    if "$SCRIPT_DIR/scripts/check-slack-roundtrip.sh" --test; then
+      log "Round-trip probe verified end-to-end."
+      if crontab -l 2>/dev/null | grep -qF "$RT_CMD"; then
+        log "Slack round-trip monitor already in crontab, leaving it in place"
       else
-        log "WARNING: the round-trip probe got no reply (error above) — NOT installing the cron entry, so it cannot page you about a false outage."
-        log "         Most likely the probe channel is not bound for inbound. Check that its ID is in SLACK_INBOUND_CHANNEL_IDS, then re-run setup.sh."
-        log "         Or verify by hand: ./scripts/check-slack-roundtrip.sh --test"
+        log "Installing hourly Slack round-trip monitor in crontab"
+        { crontab -l 2>/dev/null || true; echo "$RT_LINE"; } | crontab -
       fi
+    else
+      log "WARNING: the round-trip probe got no reply (error above)."
+      if crontab -l 2>/dev/null | grep -qF "$RT_CMD"; then
+        log "         A cron entry IS already installed and will alert hourly — that alert would be a false outage until this is fixed."
+        log "         Remove it with: crontab -l | grep -v check-slack-roundtrip | crontab -"
+      else
+        log "         NOT installing the cron entry, so it cannot page you about a false outage."
+      fi
+      log "         Check: the probe channel is in SLACK_INBOUND_CHANNEL_IDS, and the PROBER bot is invited to it."
+      log "         Re-verify by hand: ./scripts/check-slack-roundtrip.sh --test"
     fi
   else
     log "No SLACK_PROBE_CHANNEL_ID in .env, skipping the Slack round-trip monitor — nothing will notice if the agent stops answering (see 'Monitoring whether the agent still answers on Slack' in DEPLOYMENT.md)"
