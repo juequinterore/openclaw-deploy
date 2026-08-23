@@ -450,7 +450,14 @@ if command -v crontab >/dev/null 2>&1; then
   # Grep the FILE, not this shell's environment: setup.sh never sources .env
   # (only the containers do, via env_file), so $SLACK_PROBE_CHANNEL_ID is
   # always empty here and a set variable would read as missing.
-  if grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env; then
+  # Both vars are required: the probe needs a channel AND a separate prober app
+  # to post as (Slack drops a bot's mention of itself). Gating on the channel
+  # alone would run a probe that cannot possibly get a reply.
+  if grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env && ! grep -qE '^SLACK_PROBE_BOT_TOKEN=.+' .env; then
+    log "WARNING: SLACK_PROBE_CHANNEL_ID is set but SLACK_PROBE_BOT_TOKEN is not — skipping the Slack round-trip monitor."
+    log "         The probe must be posted by a SEPARATE Slack app; Slack does not deliver app_mention for a bot mentioning itself."
+    log "         See SLACK_PROBE_BOT_TOKEN in .env.example for the one-time prober app setup."
+  elif grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env; then
     RT_CMD="cd '$SCRIPT_DIR' && ./scripts/check-slack-roundtrip.sh >> '$SCRIPT_DIR/.openclaw-data/slack-roundtrip.log' 2>&1"
     RT_LINE="17 * * * * $RT_CMD"
     if crontab -l 2>/dev/null | grep -qF "$RT_CMD"; then

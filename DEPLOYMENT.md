@@ -600,6 +600,24 @@ Hourly, not daily, because the fault is intermittent and self-healing — a
 once-a-day probe can sample only the good windows and report all clear straight
 through a multi-hour outage.
 
+**The probe is posted by a separate "prober" bot, not the agent's own.** Slack
+does not deliver `app_mention` when a bot mentions itself — a loop guard — so a
+self-posted probe lands in the channel and is never routed to the agent. The
+monitor then reports an outage that isn't real (observed live 2026-08-23: the
+probe timed out after 180s while a human message in the same channel got an
+immediate reply). Create one prober app per workspace and reuse it across every
+deployment; it isn't tied to any agent, and unlike a user token it isn't tied to
+a person who can leave or revoke it:
+
+1. api.slack.com/apps → **Create New App** → From scratch (e.g. "Deployment Prober")
+2. **OAuth & Permissions** → bot scopes `chat:write` and `channels:history`
+   (`groups:history` if the probe channel is private)
+3. **Install to Workspace**, copy the `xoxb-` token into `SLACK_PROBE_BOT_TOKEN`
+4. `/invite` it to each probe channel, **alongside the agent's own bot** — both
+   must be members: the prober to post, the agent to receive the mention
+
+The script refuses to run if `SLACK_PROBE_BOT_TOKEN` equals `SLACK_BOT_TOKEN`.
+
 **Two channels, deliberately:**
 
 - `SLACK_PROBE_CHANNEL_ID` — a dedicated channel (e.g. `#hunter-monitor`) where

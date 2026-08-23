@@ -33,10 +33,33 @@
 #                           watch and nothing new to remember.
 # Silent while healthy: posts to the alert channel only on a state TRANSITION.
 #
-# Requires in .env: SLACK_BOT_TOKEN, SLACK_ALERT_CHANNEL_ID, SLACK_PROBE_CHANNEL_ID.
-# Needs scopes chat:write (post) and channels:history (read the reply back) —
-# both already in slack/hunter.yaml. A private probe channel needs
-# groups:history instead.
+# THE PROBE IS POSTED BY A SEPARATE BOT, not the agent's own. Slack does not
+# deliver app_mention when a bot mentions itself (a loop guard), so a probe sent
+# with SLACK_BOT_TOKEN reaches the channel and is never routed to the agent —
+# the monitor then reports an outage that isn't real. Observed live 2026-08-23:
+# the probe timed out after 180s while a human message in the same channel got
+# an immediate reply.
+#
+# So this needs a second, minimal Slack app ("prober") whose only job is
+# posting. To Slack it is an ordinary third party, so its @mention is delivered
+# normally. One prober app can serve every deployment on the host — it is not
+# tied to any agent, and unlike a user token it is not tied to a person who can
+# leave or revoke it.
+#
+# Requires in .env:
+#   SLACK_BOT_TOKEN         the AGENT's token — used only to resolve the agent's
+#                           identity (auth.test), never to post the probe
+#   SLACK_PROBE_BOT_TOKEN   the PROBER app's xoxb- token — posts the probe and
+#                           reads history. Scopes: chat:write + channels:history
+#                           (groups:history for a private probe channel)
+#   SLACK_ALERT_CHANNEL_ID  where alerts go
+#   SLACK_PROBE_CHANNEL_ID  where probes go (both bots must be invited)
+#
+# Setting up the prober app (once per workspace, reused by every deployment):
+#   1. api.slack.com/apps -> Create New App -> From scratch
+#   2. OAuth & Permissions -> bot scopes: chat:write, channels:history
+#   3. Install to Workspace, copy the xoxb- token
+#   4. /invite it to each probe channel, alongside the agent's bot
 #
 # Usage:
 #   check-slack-roundtrip.sh          # normal run (what cron invokes)
@@ -73,6 +96,15 @@ set +a
 [[ -n "${SLACK_ALERT_CHANNEL_ID:-}" ]] || fail "SLACK_ALERT_CHANNEL_ID not set in .env (a channel ID like C0123ABCD, or a user ID like U0123ABCD for a DM — not a #name or @handle)."
 [[ -n "${SLACK_PROBE_CHANNEL_ID:-}" ]] || fail "SLACK_PROBE_CHANNEL_ID not set in .env — create a dedicated channel (e.g. #hunter-monitor), invite the bot, and put its ID here. Do NOT reuse the agent's working channel: this posts every hour."
 
+[[ -n "${SLACK_PROBE_BOT_TOKEN:-}" ]] || fail "SLACK_PROBE_BOT_TOKEN not set in .env — the probe must be posted by a SEPARATE Slack app, because Slack does not deliver app_mention for a bot mentioning itself. See the header of this script for the one-time prober app setup."
+
+# A prober token equal to the agent's token recreates the exact self-mention
+# bug this design exists to avoid, and it fails in the worst way: the probe is
+# never delivered, so the monitor reports a permanent outage that isn't real.
+if [[ "$SLACK_PROBE_BOT_TOKEN" == "$SLACK_BOT_TOKEN" ]]; then
+  fail "SLACK_PROBE_BOT_TOKEN must be a DIFFERENT Slack app's token than SLACK_BOT_TOKEN — Slack drops a bot's mention of itself, so the agent would never see the probe."
+fi
+
 if [[ "$SLACK_PROBE_CHANNEL_ID" == "$SLACK_ALERT_CHANNEL_ID" ]]; then
   fail "SLACK_PROBE_CHANNEL_ID must differ from SLACK_ALERT_CHANNEL_ID — hourly probe traffic would bury the alerts you actually need to read."
 fi
@@ -108,19 +140,23 @@ notify_slack() {
   return 1
 }
 
-# Resolve the bot's own user ID so the probe can @mention it, and so replies
-# can be attributed to it. Doubles as a token liveness check.
+# Resolve the AGENT's identity: user_id to @mention it, bot_id to recognise its
+# replies. Matching on bot_id is what makes the reply check exact — the previous
+# version accepted any bot message in the window, so an unrelated message (or a
+# human's exchange with the agent) read as a successful probe. A monitor that
+# can report healthy while the agent is dead is worse than no monitor.
 AUTH_JSON=$(curl -sS -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
   'https://slack.com/api/auth.test' 2>&1) || AUTH_JSON=""
 BOT_USER_ID=$(printf '%s' "$AUTH_JSON" | jq -r '.user_id // empty' 2>/dev/null || true)
+AGENT_BOT_ID=$(printf '%s' "$AUTH_JSON" | jq -r '.bot_id // empty' 2>/dev/null || true)
 
 # No bot id means we could not even talk to Slack. That is "unreachable", not
 # "the agent is down" — the same three-state discipline check-claude-login.sh
 # uses. Alerting here would page someone about the agent when the real problem
 # is this host's network or a revoked token, and committing it would erase a
 # down-transition we might still owe the channel.
-if [[ -z "$BOT_USER_ID" ]]; then
-  log "Could not resolve the bot user via auth.test — cannot probe, so not alerting and not committing state."
+if [[ -z "$BOT_USER_ID" || -z "$AGENT_BOT_ID" ]]; then
+  log "Could not resolve the agent's identity via auth.test — cannot probe, so not alerting and not committing state."
   log "  response: ${AUTH_JSON:-<empty>}"
   exit 0
 fi
@@ -131,9 +167,9 @@ fi
 NONCE="$(date -u +'%Y%m%dT%H%M%SZ')-$$"
 PROBE_TEXT="<@${BOT_USER_ID}> healthcheck ${NONCE} — please reply with: ok ${NONCE}"
 
-log "Posting probe to ${SLACK_PROBE_CHANNEL_ID} (nonce=${NONCE})"
+log "Posting probe to ${SLACK_PROBE_CHANNEL_ID} as the prober bot (nonce=${NONCE}, target=${AGENT_BOT_ID})"
 POST_RESPONSE=$(curl -sS -X POST 'https://slack.com/api/chat.postMessage' \
-  -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
+  -H "Authorization: Bearer ${SLACK_PROBE_BOT_TOKEN}" \
   -H 'Content-Type: application/json; charset=utf-8' \
   --data "$(jq -n --arg channel "$SLACK_PROBE_CHANNEL_ID" --arg text "$PROBE_TEXT" \
     '{channel: $channel, text: $text}')" 2>&1) || POST_RESPONSE=""
@@ -159,17 +195,18 @@ fi
 # ping, so channel history size never affects cost — this stays O(1) however
 # long the channel has been accumulating.
 #
-# Accepts ANY message from the bot after the probe, rather than requiring the
-# nonce to be echoed back. What is being tested is whether the agent still
-# delivers replies to Slack at all; insisting on exact wording would turn a
-# normal paraphrase into a false outage. The nonce still does its job by
-# bounding the search window to this probe.
+# Accepts any message whose bot_id is the AGENT's, rather than requiring the
+# nonce to be echoed back: what is being tested is whether the agent still
+# delivers replies at all, and insisting on exact wording would turn a normal
+# paraphrase into a false outage. But the author check is strict — matching on
+# "any bot message" (the previous version) meant the prober's own post, another
+# app's message, or a human's exchange with the agent all counted as success.
 DEADLINE=$(( $(date +%s) + REPLY_TIMEOUT_SECS ))
 REPLY_TEXT=""
 while [[ -z "$REPLY_TEXT" ]] && (( $(date +%s) < DEADLINE )); do
   sleep "$POLL_INTERVAL_SECS"
   HISTORY=$(curl -sS -G 'https://slack.com/api/conversations.history' \
-    -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
+    -H "Authorization: Bearer ${SLACK_PROBE_BOT_TOKEN}" \
     --data-urlencode "channel=${SLACK_PROBE_CHANNEL_ID}" \
     --data-urlencode "oldest=${PROBE_TS}" \
     --data-urlencode 'inclusive=false' \
@@ -182,8 +219,8 @@ while [[ -z "$REPLY_TEXT" ]] && (( $(date +%s) < DEADLINE )); do
     continue
   fi
   REPLY_TEXT=$(printf '%s' "$HISTORY" \
-    | jq -r --arg bot "$BOT_USER_ID" \
-        '[.messages[]? | select(.user == $bot or .bot_id != null)] | last | .text // empty' 2>/dev/null || true)
+    | jq -r --arg botid "$AGENT_BOT_ID" \
+        '[.messages[]? | select(.bot_id == $botid)] | last | .text // empty' 2>/dev/null || true)
   [[ -n "$REPLY_TEXT" ]] && break
   log "  no reply yet ($(( DEADLINE - $(date +%s) ))s left)"
 done
@@ -194,13 +231,15 @@ if [[ -n "$REPLY_TEXT" ]]; then
 else
   CURRENT_STATE="down"
   log "No reply within ${REPLY_TIMEOUT_SECS}s — agent is not answering Slack."
-  # The probe channel needs an inbound binding of its own. Without one the
-  # gateway drops the @mention after logging `Inbound app_mention` — which
-  # looks identical to a real outage from out here. Called out on every DOWN so
-  # a misconfigured probe channel doesn't get investigated as an agent failure.
-  log "  If this is the FIRST run, check the probe channel is bound for inbound:"
-  log "    docker compose run --rm --no-deps openclaw-cli config set channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.enabled true"
-  log "    docker compose restart openclaw-gateway"
+  # Two setup mistakes look exactly like a real outage from out here, so name
+  # both on every DOWN rather than letting a misconfiguration be investigated
+  # as an agent failure.
+  log "  If this is the FIRST run, check both of these before assuming an outage:"
+  log "    1. the probe channel is bound for inbound:"
+  log "         docker compose run --rm --no-deps openclaw-cli config set channels.slack.channels.${SLACK_PROBE_CHANNEL_ID}.enabled true"
+  log "         docker compose restart openclaw-gateway"
+  log "    2. the PROBER bot is invited to the probe channel (it posts there; the"
+  log "       agent's bot must be in the channel too, to receive the mention)"
 fi
 
 if [[ "$TEST_MODE" -eq 1 ]]; then
