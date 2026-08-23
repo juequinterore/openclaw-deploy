@@ -381,6 +381,45 @@ if grep -qE '^SLACK_BOT_TOKEN=.+' .env; then
         || fail "Slack config set (channels.${ch}.enabled) failed — if the error says 'must not have additional properties', the plugin renamed this key; use the name in the error."
       BOUND_ANY=1
     done
+
+    # allowBots ON THE PROBE CHANNEL ONLY.
+    #
+    # The Slack plugin drops bot-authored messages before the mention check, so
+    # the round-trip probe (posted by the separate prober app) is received and
+    # discarded: `Inbound app_mention …` with no `cli exec` after it. Enabling
+    # allowBots for that one channel is what lets the probe reach the agent.
+    #
+    # SCOPED DELIBERATELY, NEVER GLOBAL. allowBots exists to prevent bot-to-bot
+    # loops: two bots that each answer the other ping-pong until something
+    # rate-limits. This agent runs with a `coding` tool profile (Bash/Read/
+    # Write/Edit), so "accept messages from bots" means "let any bot in the room
+    # trigger a tool-capable agent". Setting it globally would apply that to
+    # every channel the agent is in, including its working channels. Confined to
+    # the probe channel, the only other member is the prober app, which posts
+    # one fixed healthcheck string an hour.
+    #
+    # It is also a prompt-injection surface — the probe text literally instructs
+    # the agent ("please reply with: ok <nonce>") — which is a further reason to
+    # keep it to a room whose membership you control.
+    #
+    # Guarded: refuses to enable it on a channel that is also an agent working
+    # channel, which would quietly widen the blast radius.
+    PROBE_ID="$(sed -n 's/^SLACK_PROBE_CHANNEL_ID=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
+    if [[ -n "$PROBE_ID" ]]; then
+      HUNTER_ID="$(sed -n 's/^SLACK_HUNTER_CHANNEL_ID=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
+      if [[ -n "$HUNTER_ID" && "$PROBE_ID" == "$HUNTER_ID" ]]; then
+        fail "SLACK_PROBE_CHANNEL_ID equals SLACK_HUNTER_CHANNEL_ID (${PROBE_ID}). Enabling allowBots there would let any bot in the agent's working channel trigger it. Use a dedicated probe channel."
+      fi
+      # Only meaningful if the probe channel is actually bound for inbound —
+      # otherwise nothing is delivered there regardless of author.
+      if [[ " ${INBOUND_ARR[*]} " == *" ${PROBE_ID} "* ]]; then
+        log "Enabling allowBots on the probe channel ${PROBE_ID} (scoped: probe channel only, never global)"
+        docker compose run --rm --no-deps openclaw-cli config set "channels.slack.channels.${PROBE_ID}.allowBots" true \
+          || fail "Slack config set (channels.${PROBE_ID}.allowBots) failed — if the error says 'must not have additional properties', the plugin uses a different key for this; the error names the valid one. See https://docs.openclaw.ai/channels/slack"
+      else
+        log "WARNING: SLACK_PROBE_CHANNEL_ID (${PROBE_ID}) is not in SLACK_INBOUND_CHANNEL_IDS — not enabling allowBots, because nothing is delivered to an unbound channel anyway. Add it to SLACK_INBOUND_CHANNEL_IDS."
+      fi
+    fi
     # The gateway reads these at startup, so a restart is required for a newly
     # bound channel to actually receive anything. Skipped when the Slack block
     # above already restarted it.

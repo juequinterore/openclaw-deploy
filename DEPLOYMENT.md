@@ -524,6 +524,64 @@ ssh vps-user@vps-host
 cd ~/openclaw-deploy && docker compose run --rm -it openclaw-cli chat
 ```
 
+### Bot-authored messages need `allowBots` — enable it per channel, never globally
+
+The Slack plugin drops bot-authored messages **before** the mention check, so
+the round-trip probe (posted by the separate prober app) is received and
+discarded — `Inbound app_mention …` appears in the log with no `cli exec` after
+it, while a human's mention in the same channel gets an immediate reply. That
+author asymmetry is the signature.
+
+`setup.sh` enables it automatically, scoped to the probe channel:
+
+```bash
+docker compose run --rm --no-deps openclaw-cli \
+  config set channels.slack.channels.<PROBE_ID>.allowBots true
+```
+
+**Never set this globally.** `allowBots` prevents bot-to-bot loops: two bots
+that each answer the other ping-pong until something rate-limits. The agent runs
+with a `coding` tool profile (Bash/Read/Write/Edit), so accepting bot messages
+means letting any bot in the room trigger a tool-capable agent. Global scope
+applies that to every channel the agent is in, including its working channels.
+Confined to the probe channel, the only other member is the prober app posting
+one fixed string an hour.
+
+It is also a prompt-injection surface — the probe text instructs the agent
+("please reply with: ok `<nonce>`") — so keep that channel's membership to the
+agent and the prober, and nothing else.
+
+`setup.sh` refuses to enable it when `SLACK_PROBE_CHANNEL_ID` equals
+`SLACK_HUNTER_CHANNEL_ID`, and skips it when the probe channel is not in
+`SLACK_INBOUND_CHANNEL_IDS` (nothing is delivered to an unbound channel anyway).
+
+### Private channels need `groups:read`, or mentions are dropped
+
+`groups:read` is load-bearing for private channels, not just for metadata
+lookups. The gateway resolves the channel (`conversations.info`) before routing
+an inbound event, and in a private channel that call needs `groups:read`.
+Without it the resolve fails and the mention is received but never dispatched:
+
+```
+[slack] channel resolve failed; using config entries. … missing_scope; needed: groups:read
+[slack] Inbound app_mention slack:T…:channel:C0BSWB0A5TJ:user:U… -> bot:U… (channel, 100 chars)
+```
+
+…and then no `cli exec`, no reply, no error. The bot still answers in sessions
+that were already resolved, so it looks alive while every new private-channel
+mention disappears. Diagnosed live 2026-08-23.
+
+Add `groups:read` to the **agent's** app under OAuth & Permissions, then
+**Reinstall to Workspace** — which rotates the bot token, so update
+`SLACK_BOT_TOKEN` in `.env` and recreate the gateway (a plain `restart` does not
+re-read `.env`):
+
+```bash
+docker compose up -d --force-recreate openclaw-gateway
+```
+
+Public channels resolve with `channels:read` and are unaffected.
+
 ### Channels must be bound explicitly, or they're silently dead
 
 A Slack channel the agent should answer in needs an entry under
