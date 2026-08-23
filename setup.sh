@@ -321,6 +321,38 @@ if grep -qE '^SLACK_BOT_TOKEN=.+' .env && grep -qE '^SLACK_APP_TOKEN=.+' .env; t
       || fail "Slack config set (enabled) failed."
     docker compose run --rm openclaw-cli config set channels.slack.mode socket \
       || fail "Slack config set (mode) failed."
+    # Per-channel inbound bindings. WITHOUT AN ENTRY HERE A CHANNEL IS SILENTLY
+    # DEAD: the Slack plugin logs `Inbound app_mention ...` and then drops the
+    # event — no dispatch, no agent turn, no error anywhere. DMs are unaffected
+    # (they route via session.dmScope), which is what makes this so confusing to
+    # diagnose: the bot answers you privately while ignoring every @mention in a
+    # channel it is a full member of, with correct scopes and subscriptions.
+    # Diagnosed live 2026-08-22 on hunter-dev (C0BSWB0A5TJ).
+    #
+    # The property is `enabled`. `allow` is rejected by the plugin's schema
+    # ("must not have additional properties") — the error names the offending
+    # key, so if a future plugin version renames it, that message tells you what
+    # to use instead.
+    #
+    # Space-separated channel IDs in SLACK_INBOUND_CHANNEL_IDS. Idempotent, so
+    # re-running setup.sh is safe.
+    # Read from the FILE, not the environment — setup.sh never sources .env
+    # (only the containers do, via env_file), so the variable is always empty
+    # in this shell. Strips optional surrounding quotes.
+    INBOUND_IDS="$(sed -n 's/^SLACK_INBOUND_CHANNEL_IDS=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
+    # Split explicitly with read -ra rather than relying on unquoted-expansion
+    # word splitting, so the loop behaves the same under any shell.
+    read -ra INBOUND_ARR <<< "$INBOUND_IDS"
+    if [[ "${#INBOUND_ARR[@]}" -gt 0 ]]; then
+      for ch in "${INBOUND_ARR[@]}"; do
+        log "Enabling inbound Slack channel ${ch}"
+        docker compose run --rm openclaw-cli config set "channels.slack.channels.${ch}.enabled" true \
+          || fail "Slack config set (channels.${ch}.enabled) failed — if the error says 'must not have additional properties', the plugin renamed this key; use the name in the error."
+      done
+    else
+      log "No SLACK_INBOUND_CHANNEL_IDS in .env — Slack DMs will work, but @mentions in channels will be silently ignored (see 'Wire up Slack' in DEPLOYMENT.md)"
+    fi
+
     log "Slack configured. Restarting gateway to apply."
     docker compose restart openclaw-gateway
     sleep 5
@@ -370,6 +402,38 @@ if command -v crontab >/dev/null 2>&1; then
     { crontab -l 2>/dev/null || true; echo "$HB_LINE"; } | crontab -
   fi
 
+  # Hourly Slack round-trip probe. Only installed when SLACK_PROBE_CHANNEL_ID
+  # is set, because it needs a dedicated channel to ping in and there is no
+  # safe default — pointing it at the agent's working channel would bury real
+  # output under ~48 probe messages a day.
+  #
+  # Separate from the login monitor because it answers a different question. A
+  # working Claude login says the agent can THINK; it says nothing about
+  # whether anyone can REACH it. Observed 2026-08-22: ~16h of unanswered Slack
+  # with a healthy container, a connected socket, valid tokens and working
+  # outbound posting — every cheap signal green while the agent was
+  # unreachable. The only way to detect that is to actually ask and wait for
+  # an answer.
+  #
+  # Runs at :17 so it never lands on the same minute as an agent heartbeat at
+  # :00/:30, which would make `skipWhenBusy` drop the probe and report a false
+  # outage.
+  # Grep the FILE, not this shell's environment: setup.sh never sources .env
+  # (only the containers do, via env_file), so $SLACK_PROBE_CHANNEL_ID is
+  # always empty here and a set variable would read as missing.
+  if grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env; then
+    RT_CMD="cd '$SCRIPT_DIR' && ./scripts/check-slack-roundtrip.sh >> '$SCRIPT_DIR/.openclaw-data/slack-roundtrip.log' 2>&1"
+    RT_LINE="17 * * * * $RT_CMD"
+    if crontab -l 2>/dev/null | grep -qF "$RT_CMD"; then
+      log "Slack round-trip monitor already in crontab, skipping"
+    else
+      log "Installing hourly Slack round-trip monitor in crontab (see scripts/check-slack-roundtrip.sh)"
+      { crontab -l 2>/dev/null || true; echo "$RT_LINE"; } | crontab -
+    fi
+  else
+    log "No SLACK_PROBE_CHANNEL_ID in .env, skipping the Slack round-trip monitor — nothing will notice if the agent stops answering (see 'Monitoring whether the agent still answers on Slack' in DEPLOYMENT.md)"
+  fi
+
   # Prove the alert path works NOW rather than discovering months later that
   # every tick has been dying into a log nobody reads. A monitor that cannot
   # reach its channel is worse than no monitor: it looks installed and its
@@ -391,6 +455,24 @@ if command -v crontab >/dev/null 2>&1; then
     else
       log "WARNING: the login monitor could not post to Slack (error above). It is installed but WILL NOT ALERT until that is fixed."
       log "         Re-verify with: ./scripts/check-claude-login.sh --test"
+    fi
+  fi
+  # Same end-to-end proof for the round-trip monitor, and it verifies more than
+  # the login one: a successful --test means the probe posted, the agent saw
+  # the mention, dispatched a turn and replied — i.e. the whole inbound path
+  # including the per-channel binding is working. A failure here most often
+  # means the probe channel has no `channels.slack.channels.<ID>.enabled`
+  # entry, so the mention is received and silently dropped.
+  if grep -qE '^SLACK_PROBE_CHANNEL_ID=.+' .env; then
+    log "Verifying the Slack round-trip monitor (posts a probe and waits for a reply — this can take a minute)"
+    if "$SCRIPT_DIR/scripts/check-slack-roundtrip.sh" --test; then
+      log "Slack round-trip monitor verified end-to-end."
+    else
+      log "WARNING: the round-trip probe got no reply (error above). The monitor is installed but would report a false outage."
+      log "         Most likely the probe channel is not bound for inbound. Fix with:"
+      log "         docker compose run --rm --no-deps openclaw-cli config set channels.slack.channels.<PROBE_ID>.enabled true"
+      log "         docker compose restart openclaw-gateway"
+      log "         Re-verify with: ./scripts/check-slack-roundtrip.sh --test"
     fi
   fi
 else

@@ -524,6 +524,51 @@ ssh vps-user@vps-host
 cd ~/openclaw-deploy && docker compose run --rm -it openclaw-cli chat
 ```
 
+### Channels must be bound explicitly, or they're silently dead
+
+A Slack channel the agent should answer in needs an entry under
+`channels.slack.channels`. Without one the gateway **receives the event and
+drops it** — the log shows
+
+```
+[slack] Inbound app_mention slack:T…:channel:C0BSWB0A5TJ:user:U… -> bot:U… (channel, 17 chars)
+```
+
+and then nothing: no `cli exec`, no agent turn, no error. DMs are unaffected
+(they route via `session.dmScope`), so the bot answers you privately while
+ignoring every `@mention` in a channel it has joined — with correct scopes,
+correct event subscriptions, a connected socket and a healthy container.
+Diagnosed live 2026-08-22 on hunter-dev after the bot went quiet in
+`C0BSWB0A5TJ`; nothing in the logs names the missing binding.
+
+Easiest path: list the channel IDs in `.env` **before** running `setup.sh`,
+which wires each one up for you:
+```bash
+SLACK_INBOUND_CHANNEL_IDS="C0ATPASEZFZ C0BSWB0A5TJ"
+```
+
+Or bind one any time:
+```bash
+docker compose run --rm --no-deps openclaw-cli \
+  config set channels.slack.channels.C0BSWB0A5TJ.enabled true
+docker compose restart openclaw-gateway
+```
+
+The property is `enabled`. `allow` is rejected —
+`must not have additional properties: "allow"` — and that error names the
+offending key, so it also tells you the valid name if a future plugin version
+renames it.
+
+`--no-deps` is load-bearing on any `compose run`: without it Compose reconciles
+`openclaw-cli`'s `depends_on` and can recreate a *different* deployment's
+running gateway (see the comment in `scripts/check-claude-login.sh`).
+
+**Verify** by mentioning the bot and watching for a `cli exec` line to follow
+the `Inbound app_mention`:
+```bash
+docker logs --since 5m <project>-openclaw-gateway-1 2>&1 | grep -iE "app_mention|trigger="
+```
+
 ### Security note for Slack
 
 OpenClaw treats this as a single-operator agent by default. If multiple
@@ -531,6 +576,62 @@ people in the Slack workspace can DM or mention the bot, they share the same
 delegated tool authority. Consider allowlisting/mention-gating
 (`docs.openclaw.ai/gateway/security`) if that's not desired for your
 workspace.
+
+### Monitoring whether the agent still answers on Slack
+
+A healthy container is **not** evidence that the agent is reachable. Observed
+live (2026-08-22, hunter-dev, ~16h): the gateway was `Up (healthy)`,
+`[slack] socket mode connected` sat in the log with no reconnect or error after
+it, both tokens passed `auth.test`, the bot was in the channel, event
+subscriptions were intact, and outbound `chat.postMessage` worked first try —
+while every Slack message went unanswered. Inbound events *did* arrive and the
+model *did* run; the turn just produced no reply payload
+(`visible channel turn dispatched with no queued reply payloads`) and nothing
+was sent back. It then recovered on its own with no config change.
+
+Every cheap check was green for the whole outage, so the monitor asks the only
+question that distinguishes healthy from broken: **does it reply?**
+
+| Script | Cadence | Speaks when |
+| --- | --- | --- |
+| `scripts/check-slack-roundtrip.sh` | hourly | only on a state **transition** (ok→down, down→ok) |
+
+Hourly, not daily, because the fault is intermittent and self-healing — a
+once-a-day probe can sample only the good windows and report all clear straight
+through a multi-hour outage.
+
+**Two channels, deliberately:**
+
+- `SLACK_PROBE_CHANNEL_ID` — a dedicated channel (e.g. `#hunter-monitor`) where
+  the hourly ping/pong lives. ~48 messages/day. Must not be the agent's working
+  channel or the alert channel; the script refuses to start if it collides with
+  either.
+- `SLACK_ALERT_CHANNEL_ID` — where alerts land, the **same** channel the Claude
+  login monitor already uses. One place to watch, and silence means healthy.
+
+Like the login monitor it runs from the **host** — and touches no `docker` at
+all, only the Slack Web API, so it stays valid even when the stack is down.
+Needs `chat:write` and `channels:history` (`groups:history` for a private probe
+channel); both are already in `slack/hunter.yaml`.
+
+**Prove it works without waiting for an outage:**
+```bash
+./scripts/check-slack-roundtrip.sh --test   # one probe, verbose, state file untouched
+```
+
+**Install the cron entry** (not yet added by `setup.sh`):
+```bash
+(crontab -l 2>/dev/null; echo "17 * * * * cd $PWD && ./scripts/check-slack-roundtrip.sh >> .openclaw-data/slack-roundtrip.log 2>&1") | crontab -
+```
+Offset from the hour so it doesn't collide with the agent's own :00 heartbeat.
+
+**When it fires**, the alert includes the triage command. Check delivery, not
+liveness — `no queued reply payloads` means events arrived and the reply was
+dropped after the model ran, which is a different problem from a dead socket.
+
+Three states, like the login monitor: a probe that can't post, or can't reach
+`auth.test`, is **unreachable** — logged, never alerted, never committed, since
+it says nothing about whether the agent is answering.
 
 ### Monitoring the Claude CLI login
 
