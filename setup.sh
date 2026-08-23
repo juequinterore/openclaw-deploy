@@ -406,6 +406,17 @@ if grep -qE '^SLACK_BOT_TOKEN=.+' .env; then
     # channel, which would quietly widen the blast radius.
     PROBE_ID="$(sed -n 's/^SLACK_PROBE_CHANNEL_ID=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
     if [[ -n "$PROBE_ID" ]]; then
+      # Resolve the PROBER's own user id from its token, rather than asking the
+      # operator to look it up: it is needed for the users allowlist below, and
+      # auth.test is the authoritative source. Deriving it also keeps this
+      # working unchanged across deployments that each have their own prober.
+      PROBER_TOKEN="$(sed -n 's/^SLACK_PROBE_BOT_TOKEN=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
+      PROBER_BOT_USER_ID=""
+      if [[ -n "$PROBER_TOKEN" ]]; then
+        PROBER_BOT_USER_ID="$(curl -sS -H "Authorization: Bearer ${PROBER_TOKEN}" \
+          'https://slack.com/api/auth.test' 2>/dev/null \
+          | jq -r '.user_id // empty' 2>/dev/null || true)"
+      fi
       HUNTER_ID="$(sed -n 's/^SLACK_HUNTER_CHANNEL_ID=//p' .env | tail -1 | tr -d '"'"'"'"' | tr -d '\r')"
       if [[ -n "$HUNTER_ID" && "$PROBE_ID" == "$HUNTER_ID" ]]; then
         fail "SLACK_PROBE_CHANNEL_ID equals SLACK_HUNTER_CHANNEL_ID (${PROBE_ID}). Enabling allowBots there would let any bot in the agent's working channel trigger it. Use a dedicated probe channel."
@@ -416,6 +427,34 @@ if grep -qE '^SLACK_BOT_TOKEN=.+' .env; then
         log "Enabling allowBots on the probe channel ${PROBE_ID} (scoped: probe channel only, never global)"
         docker compose run --rm --no-deps openclaw-cli config set "channels.slack.channels.${PROBE_ID}.allowBots" true \
           || fail "Slack config set (channels.${PROBE_ID}.allowBots) failed — if the error says 'must not have additional properties', the plugin uses a different key for this; the error names the valid one. See https://docs.openclaw.ai/channels/slack"
+
+        # allowBots ALONE IS NOT ENOUGH. Per docs.openclaw.ai/channels/slack it
+        # is deliberately conservative for (private) channels: a bot-authored
+        # room message is accepted only when the sending bot is in that room's
+        # `users` allowlist, OR an explicit owner id from
+        # channels.slack.allowFrom is currently a room member. Without one of
+        # those the message is dropped even with allowBots true — observed live
+        # 2026-08-23: allowBots hot-reloaded at 18:12:13, prober mention at
+        # 18:13:20 still dropped, while a human mention 14s later dispatched in
+        # 1s.
+        #
+        # The `users` allowlist is the better of the two: owner presence is
+        # resolved through conversations.members, which needs channels:read for
+        # public rooms and groups:read for private ones, and the docs are
+        # explicit that a failed member lookup DROPS the bot message. The
+        # allowlist needs no lookup at all, so it cannot fail that way — and it
+        # names exactly one bot instead of trusting whoever happens to be in the
+        # room.
+        if [[ -n "$PROBER_BOT_USER_ID" ]]; then
+          log "Allowlisting the prober bot ${PROBER_BOT_USER_ID} in ${PROBE_ID} (required — allowBots alone drops bot messages)"
+          docker compose run --rm --no-deps openclaw-cli config set --json "channels.slack.channels.${PROBE_ID}.users" "[\"${PROBER_BOT_USER_ID}\"]" \
+            || fail "Slack config set (channels.${PROBE_ID}.users) failed. If --json is unsupported by this CLI version, set it by hand: config set channels.slack.channels.${PROBE_ID}.users '[\"${PROBER_BOT_USER_ID}\"]'"
+        else
+          log "WARNING: could not resolve the prober bot's user id from SLACK_PROBE_BOT_TOKEN — skipping the users allowlist."
+          log "         allowBots alone will NOT accept the probe: the sending bot must be in the channel's users allowlist, or an owner from channels.slack.allowFrom must be a room member."
+          log "         Fix by hand once you know the prober's U… id:"
+          log "           docker compose run --rm --no-deps openclaw-cli config set --json channels.slack.channels.${PROBE_ID}.users '[\"U…\"]'"
+        fi
       else
         log "WARNING: SLACK_PROBE_CHANNEL_ID (${PROBE_ID}) is not in SLACK_INBOUND_CHANNEL_IDS — not enabling allowBots, because nothing is delivered to an unbound channel anyway. Add it to SLACK_INBOUND_CHANNEL_IDS."
       fi

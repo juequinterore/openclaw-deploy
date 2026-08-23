@@ -555,6 +555,29 @@ agent and the prober, and nothing else.
 `SLACK_HUNTER_CHANNEL_ID`, and skips it when the probe channel is not in
 `SLACK_INBOUND_CHANNEL_IDS` (nothing is delivered to an unbound channel anyway).
 
+**`allowBots` alone is not enough.** Per
+[the Slack channel docs](https://docs.openclaw.ai/channels/slack) it is
+deliberately conservative in channels: a bot-authored room message is accepted
+only when the sending bot is in that room's `users` allowlist, **or** an explicit
+owner ID from `channels.slack.allowFrom` is currently a room member. Without one
+of those, the message is dropped even with `allowBots: true` — observed live:
+`allowBots` hot-reloaded at 18:12:13, the prober's mention at 18:13:20 was still
+dropped, while a human mention 14 seconds later dispatched in one second.
+
+`setup.sh` therefore also allowlists the prober, resolving its user ID from
+`SLACK_PROBE_BOT_TOKEN` via `auth.test`:
+
+```bash
+docker compose run --rm --no-deps openclaw-cli \
+  config set --json channels.slack.channels.<PROBE_ID>.users '["U…"]'
+```
+
+The allowlist is preferred over owner-presence because owner presence is checked
+through `conversations.members`, which needs `channels:read` for public rooms and
+`groups:read` for private ones — and per the docs a **failed member lookup drops
+the bot message**. The allowlist needs no lookup, so it cannot fail that way, and
+it names exactly one bot rather than trusting whoever is in the room.
+
 ### Private channels need `groups:read`, or mentions are dropped
 
 `groups:read` is load-bearing for private channels, not just for metadata
